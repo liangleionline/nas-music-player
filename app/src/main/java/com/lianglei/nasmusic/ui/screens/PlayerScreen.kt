@@ -9,6 +9,9 @@ import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -34,9 +37,7 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -298,9 +299,6 @@ private fun onlineSourceLabel(key: String): String = when (key.lowercase()) {
     else -> key.uppercase()
 }
 
-/** 一次歌词加载的结果：全部候选 + 默认选中的来源 */
-private data class LoadedLyrics(val all: List<LyricCandidate>, val default: LyricCandidate?)
-
 @Composable
 fun PlayerScreen(onOpenQueue: () -> Unit = {}, backgroundRunning: Boolean = true) {
     val queue by PlayerManager.queue.collectAsStateWithLifecycle()
@@ -368,71 +366,93 @@ fun PlayerScreen(onOpenQueue: () -> Unit = {}, backgroundRunning: Boolean = true
     // 在线歌词自动匹配开关（设置页可关，默认开）；开关变化时重新加载当前歌曲歌词
     val autoMatchEnabled by LyricMatchPrefs.enabled.collectAsState()
     LaunchedEffect(song?.id, autoMatchEnabled) {
-        if (song == null) {
+        val currentSong = song
+        if (currentSong == null) {
             lrcLines = emptyList(); lyricSource = ""
             candidates = emptyList(); selectedSourceKey = null
             return@LaunchedEffect
         }
         // 切歌先清空候选与选中（lrcLines 保留上一首直到新结果替换，避免歌词面板整块消失）
         candidates = emptyList(); selectedSourceKey = null
-        val loaded = try {
-            withContext(kotlinx.coroutines.Dispatchers.IO) {
-                // 1) 本地来源全部收集（存在才加）：同名 .ttml > 同名 .lrc > 内嵌标签，供弹窗手动切换
-                val local = ArrayList<LyricCandidate>()
-                val file = File(song.data)
-                val ttmlFile = File(file.parentFile, file.nameWithoutExtension + ".ttml")
-                val lrcFile = File(file.parentFile, file.nameWithoutExtension + ".lrc")
-                runCatching {
-                    if (ttmlFile.exists()) {
-                        val parsed = parseLyricsAuto(ttmlFile.readText()).splitLyricLines()
-                        if (parsed.isNotEmpty()) {
-                            local += LyricCandidate("ttml", "TTML 文件", parsed, false, parsed.any { it.words.isNotEmpty() })
-                        }
+
+        // 阶段 1：本地歌词（同名 .ttml > 同名 .lrc > 内嵌标签）先解析并立即上屏。
+        // 在线匹配通常要数秒，期间先显示本地歌词，避免播放页空白成"暂无歌词"。
+        val local = withContext(kotlinx.coroutines.Dispatchers.IO) {
+            val result = ArrayList<LyricCandidate>()
+            val file = File(currentSong.data)
+            val ttmlFile = File(file.parentFile, file.nameWithoutExtension + ".ttml")
+            val lrcFile = File(file.parentFile, file.nameWithoutExtension + ".lrc")
+            runCatching {
+                if (ttmlFile.exists()) {
+                    val parsed = parseLyricsAuto(ttmlFile.readText()).splitLyricLines()
+                    if (parsed.isNotEmpty()) {
+                        result += LyricCandidate("ttml", "TTML 文件", parsed, false, parsed.any { it.words.isNotEmpty() })
                     }
                 }
-                runCatching {
-                    if (lrcFile.exists()) {
-                        val parsed = parseLrc(lrcFile.readText()).splitLyricLines()
-                        if (parsed.isNotEmpty()) {
-                            local += LyricCandidate("lrc", "LRC 文件", parsed, false, parsed.any { it.words.isNotEmpty() })
-                        }
-                    }
-                }
-                runCatching {
-                    val embeddedRaw = readEmbeddedLyricsCached(song, ctx) // 本地读标签区 / 飞牛 URL Range 读头尾，带磁盘缓存
-                    if (embeddedRaw.isNotBlank()) {
-                        val parsed = parseLyricsAuto(embeddedRaw).splitLyricLines()
-                        if (parsed.isNotEmpty()) {
-                            local += LyricCandidate("embedded", "内嵌歌词", parsed, false, parsed.any { it.words.isNotEmpty() })
-                        }
-                    }
-                }
-                // 2) 在线最佳来源（开关开时）：现有 match 走缓存/打分选优，作为默认在线候选
-                val onlineCand = runCatching {
-                    if (autoMatchEnabled) OnlineLyricsMatcher.match(ctx, song) else null
-                }.getOrNull()?.takeIf { it.lines.isNotEmpty() }?.let {
-                    LyricCandidate(
-                        key = it.sourceKey,
-                        label = onlineSourceLabel(it.sourceKey),
-                        lines = it.lines,
-                        online = true,
-                        wordByWord = it.lines.any { l -> l.words.isNotEmpty() }
-                    )
-                }
-                val all = buildList {
-                    if (onlineCand != null) add(onlineCand)
-                    addAll(local)
-                }
-                // 默认选中：在线最佳优先，否则本地按 TTML > LRC > 内嵌
-                LoadedLyrics(all, onlineCand ?: local.firstOrNull())
             }
-        } catch (e: Exception) {
-            LoadedLyrics(emptyList(), null)
+            runCatching {
+                if (lrcFile.exists()) {
+                    val parsed = parseLrc(lrcFile.readText()).splitLyricLines()
+                    if (parsed.isNotEmpty()) {
+                        result += LyricCandidate("lrc", "LRC 文件", parsed, false, parsed.any { it.words.isNotEmpty() })
+                    }
+                }
+            }
+            runCatching {
+                val embeddedRaw = readEmbeddedLyricsCached(currentSong, ctx) // 本地读标签区 / 飞牛 URL Range 读头尾，带磁盘缓存
+                if (embeddedRaw.isNotBlank()) {
+                    val parsed = parseLyricsAuto(embeddedRaw).splitLyricLines()
+                    if (parsed.isNotEmpty()) {
+                        result += LyricCandidate("embedded", "内嵌歌词", parsed, false, parsed.any { it.words.isNotEmpty() })
+                    }
+                }
+            }
+            result
         }
-        candidates = loaded.all
-        selectedSourceKey = loaded.default?.key
-        lrcLines = loaded.default?.lines ?: emptyList()
-        lyricSource = loaded.default?.key?.uppercase() ?: ""
+        // 切歌竞态保护：IO 期间协程可能被取消，或返回时已切到别的歌，旧结果不得覆盖新歌
+        if (song?.id != currentSong.id) return@LaunchedEffect
+        if (local.isNotEmpty()) {
+            candidates = local
+            val firstLocal = local.first()
+            selectedSourceKey = firstLocal.key
+            lrcLines = firstLocal.lines
+            lyricSource = firstLocal.key.uppercase()
+        }
+
+        // 阶段 2：在线最佳来源（开关开时）；成功后在线优先替换本地显示，失败则保留已上屏的本地歌词
+        if (autoMatchEnabled) {
+            val onlineCand = withContext(kotlinx.coroutines.Dispatchers.IO) {
+                runCatching { OnlineLyricsMatcher.match(ctx, currentSong) }.getOrNull()
+                    ?.takeIf { it.lines.isNotEmpty() }
+                    ?.let {
+                        LyricCandidate(
+                            key = it.sourceKey,
+                            label = onlineSourceLabel(it.sourceKey),
+                            lines = it.lines,
+                            online = true,
+                            wordByWord = it.lines.any { l -> l.words.isNotEmpty() }
+                        )
+                    }
+            }
+            if (song?.id != currentSong.id) return@LaunchedEffect
+            if (onlineCand != null) {
+                candidates = listOf(onlineCand) + local
+                selectedSourceKey = onlineCand.key
+                lrcLines = onlineCand.lines
+                lyricSource = onlineCand.key.uppercase()
+            } else if (local.isEmpty()) {
+                // 无本地且在线失败：清空可能残留的上一首歌词，明确显示"暂无歌词"
+                candidates = emptyList()
+                selectedSourceKey = null
+                lrcLines = emptyList()
+                lyricSource = ""
+            }
+        } else if (local.isEmpty()) {
+            candidates = emptyList()
+            selectedSourceKey = null
+            lrcLines = emptyList()
+            lyricSource = ""
+        }
     }
 
     // 手动切换来源：更新当前歌词与左下角标签
@@ -1736,27 +1756,30 @@ private fun LyricPanelContent(
     // 当前组的高亮行：优先含假名的日文行；纯中文/纯英文歌词组取第一行
     val activeJp = activeGroup.firstOrNull { l -> l.text.any { c -> isKana(c) } } ?: activeGroup.firstOrNull()
 
-    // 当前高亮主行在歌词 Column 内的布局位置/高度，用于把它精确平移到视口垂直中心（替代旧的整体居中：
-    // 旧方案下当前句在渲染窗口内的相对位置随换行数漂移，真机上会偏下）。
-    var activeTopPx by remember { mutableStateOf(0f) }
-    var activeHeightPx by remember { mutableStateOf(0f) }
-    // 测量值由 active 主行的 onGloballyPositioned 持续更新；切歌/换来源后新 active 行重新布局会回调，
-    // 不在此重置（重置可能晚于布局回调导致停在 0、歌词不居中）。
+    // 歌词列表用 LazyColumn 自动跟随：当前组滚动到视口偏上居中位置。滚动机制保证当前句一定在可视区内，
+    // 不会像旧的 translationY 平移那样在测量未回调/前奏时把高亮句移出裁剪视口（v1.5.40 真机回归）。
+    val lyricListState = rememberLazyListState()
+    // 切歌/换来源（lrcLines 引用变化）先瞬时回到顶部，避免跨歌长距离滚动动画
+    var lastLyricLinesRef by remember { mutableStateOf<Any?>(null) }
+    LaunchedEffect(lrcLines) {
+        if (lrcLines !== lastLyricLinesRef) {
+            lastLyricLinesRef = lrcLines
+            lyricListState.scrollToItem(0)
+        }
+    }
 
     // clipToBounds：歌词自动换行后内容可能高于面板，超出部分裁掉，避免压到下方进度条/控制键
     BoxWithConstraints(Modifier.fillMaxSize().clipToBounds(), contentAlignment = Alignment.TopStart) {
-        val viewportHeightPx = with(LocalDensity.current) { maxHeight.toPx() }
-        // 目标平移量：让 active 主行中心对齐视口中心；未测量前不平移（避免首帧跳到 H/2）
-        val targetDy = if (activeTopPx > 0f && activeHeightPx > 0f) {
-            viewportHeightPx / 2f - activeTopPx - activeHeightPx / 2f
-        } else {
-            0f
+        // 上下留白约为视口高度的 42%：让首/末组也能滚到视口偏上居中位置，当前主行稳定落在视觉中心附近
+        val centerPadPx = with(LocalDensity.current) { maxHeight.toPx() * 0.42f }
+        val centerPadDp = with(LocalDensity.current) { centerPadPx.toDp() }
+        // 当前组变化时平滑跟随，把当前组顶部定位到视口 42% 处；active=-1（前奏/尚未到句）锚定第一组，
+        // 避免歌词堆在顶部找不到当前句。scrollOffset 为 item 顶部相对视口顶部的向下偏移（px）。
+        LaunchedEffect(activeGroupIdx, lyricGroups.size) {
+            if (lyricGroups.isNotEmpty()) {
+                lyricListState.animateScrollToItem(activeGroupIdx.coerceAtLeast(0), centerPadPx.toInt())
+            }
         }
-        val animatedDy by animateFloatAsState(
-            targetValue = targetDy,
-            animationSpec = tween(durationMillis = 280, easing = FastOutSlowInEasing),
-            label = "lyricCenterDy"
-        )
         if (lrcLines.isEmpty()) {
             Text(
                 stringResource(R.string.no_lyrics),
@@ -1765,18 +1788,15 @@ private fun LyricPanelContent(
                 modifier = Modifier.align(Alignment.Center)
             )
         } else {
-            Column(
-                Modifier.fillMaxWidth()
-                    .padding(start = 24.dp, end = 24.dp)
-                    .graphicsLayer { translationY = animatedDy },
-                horizontalAlignment = Alignment.Start
+            LazyColumn(
+                state = lyricListState,
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(start = 24.dp, end = 24.dp, top = centerPadDp, bottom = centerPadDp)
             ) {
-                val from = (activeGroupIdx - 5).coerceAtLeast(0)
-                val to = (activeGroupIdx + 5).coerceAtMost(lyricGroups.size - 1)
-                for (gi in from..to) {
-                    val g = lyricGroups[gi]
-                    for (li in g.indices) {
-                        val line = g[li]
+                itemsIndexed(lyricGroups, key = { gi, _ -> gi }) { gi, g ->
+                    Column(Modifier.fillMaxWidth()) {
+                        for (li in g.indices) {
+                            val line = g[li]
                         val isJp = line.text.any { c -> isKana(c) }
                         val isLastInGroup = li == g.lastIndex
                         if (gi == activeGroupIdx && line === activeJp) {
@@ -1828,10 +1848,6 @@ private fun LyricPanelContent(
                                     fontWeight = FontWeight.Bold,
                                     maxLines = Int.MAX_VALUE,
                                     modifier = Modifier.fillMaxWidth()
-                                        .onGloballyPositioned { coords ->
-                                            activeTopPx = coords.positionInParent().y
-                                            activeHeightPx = coords.size.height.toFloat()
-                                        }
                                 )
                             } else {
                                 Text(
@@ -1841,10 +1857,6 @@ private fun LyricPanelContent(
                                     fontWeight = FontWeight.Bold,
                                     maxLines = Int.MAX_VALUE,
                                     modifier = Modifier.fillMaxWidth()
-                                        .onGloballyPositioned { coords ->
-                                            activeTopPx = coords.positionInParent().y
-                                            activeHeightPx = coords.size.height.toFloat()
-                                        }
                                 )
                             }
                         } else {
@@ -1858,6 +1870,7 @@ private fun LyricPanelContent(
                         }
                         // 间距：日文行后小间距（翻译紧跟），组末行正常间距（组与组分开）
                         Spacer(Modifier.height(if (!isLastInGroup && isJp) 6.dp else 27.dp))
+                        }
                     }
                 }
             }
