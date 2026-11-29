@@ -406,6 +406,8 @@ object PlayerManager {
                 if (!restoredOnce && list.isNotEmpty()) restoreState(list)
             }
         }
+        // v1.5.50：启动“下一首”音频 + 歌词后台预加载（仅播放中；音频仅 WiFi/有线）
+        appCtx?.let { NextSongPreloader.start(it) }
     }
 
     fun saveState() {
