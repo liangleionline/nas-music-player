@@ -85,10 +85,38 @@ object OnlineLyricsMatcher {
             album = song.album.takeIf { it.isNotBlank() },
             durationMs = song.duration.takeIf { it > 0 },
         )
+        val fp = fingerprint(song)
         return coordinator.matchAll(request).mapNotNull { matched ->
             val lines = matched.lyrics.toLrcLines()
-            if (lines.isEmpty()) null else OnlineMatch(lines, sourceKeyOf(matched.source))
+            if (lines.isEmpty()) {
+                null
+            } else {
+                val key = sourceKeyOf(matched.source)
+                // 弹窗懒加载拿到的各源结果顺带落盘，下次用户手动选到该源时可直接命中按源缓存
+                writeSourceCache(context, fp, key, lines)
+                OnlineMatch(lines, key)
+            }
         }
+    }
+
+    /**
+     * 按指定在线来源（netease/qq/kugou）取歌词：优先读该源的独立磁盘缓存（命中不联网），
+     * 未命中则并行抓取三源并取目标源，成功后落盘该源缓存。供"用户上次手动选择的在线源"恢复使用。
+     */
+    suspend fun matchSource(context: Context, song: Song, sourceKey: String): OnlineMatch? {
+        val fp = fingerprint(song)
+        readSourceCache(context, fp, sourceKey)?.let { cached ->
+            if (cached.lines.isNotEmpty()) return OnlineMatch(cached.lines, sourceKey)
+        }
+        return matchAll(context, song).firstOrNull { it.sourceKey == sourceKey }
+    }
+
+    /**
+     * 把用户手动选定的在线源歌词立即写入该源独立缓存（非 suspend，调用方应放在 IO 线程）。
+     * 这样下次播放同一首歌时 [matchSource] 可直接命中缓存、不再联网。
+     */
+    fun saveSourceCache(context: Context, song: Song, sourceKey: String, lines: List<LrcLine>) {
+        writeSourceCache(context, fingerprint(song), sourceKey, lines)
     }
 
     private fun sourceKeyOf(source: LyricsSourceId): String = when (source) {
@@ -120,6 +148,9 @@ object OnlineLyricsMatcher {
         }
         return out.sortedBy { it.time }
     }
+
+    /** 对外暴露歌曲指纹（供来源选择持久化做 key，与在线缓存同一套口径）。 */
+    fun songFingerprint(song: Song): String = fingerprint(song)
 
     private fun fingerprint(song: Song): String {
         val value = listOf(
@@ -212,6 +243,72 @@ object OnlineLyricsMatcher {
                 .put("lines", JSONArray())
             File(cacheDir(context), "$fp.json").writeText(json.toString())
         } catch (_: Exception) {
+        }
+    }
+
+    /** 按来源独立缓存文件：$fp-$sourceKey.json（用户手动选择的在线源可单独命中，不被全局最佳覆盖）。 */
+    private fun sourceCacheFile(context: Context, fp: String, sourceKey: String): File =
+        File(cacheDir(context), "$fp-$sourceKey.json")
+
+    private fun readSourceCache(context: Context, fp: String, sourceKey: String): Cached? {
+        return try {
+            val file = sourceCacheFile(context, fp, sourceKey)
+            if (!file.exists()) return null
+            val json = JSONObject(file.readText())
+            if (json.optString("fp") != fp) return null
+            if (json.optString("source", "") != sourceKey) return null
+            if (json.optLong("expires", 0L) <= System.currentTimeMillis()) return null
+            val arr = json.optJSONArray("lines") ?: JSONArray()
+            val lines = buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val text = o.optString("text")
+                    if (text.isBlank()) continue
+                    val wordsArr = o.optJSONArray("words")
+                    val words = if (wordsArr != null) {
+                        buildList {
+                            for (j in 0 until wordsArr.length()) {
+                                val w = wordsArr.optJSONObject(j) ?: continue
+                                val wt = w.optString("t")
+                                if (wt.isNotBlank()) {
+                                    add(LrcWord(w.optLong("s"), w.optLong("e"), wt))
+                                }
+                            }
+                        }
+                    } else {
+                        emptyList()
+                    }
+                    add(LrcLine(o.optLong("t"), text, words))
+                }
+            }
+            Cached(lines, sourceKey)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun writeSourceCache(context: Context, fp: String, sourceKey: String, lines: List<LrcLine>) {
+        try {
+            val arr = JSONArray()
+            lines.forEach { line ->
+                val o = JSONObject().put("t", line.time).put("text", line.text)
+                if (line.words.isNotEmpty()) {
+                    val wa = JSONArray()
+                    line.words.forEach { w ->
+                        wa.put(JSONObject().put("s", w.startMs).put("e", w.endMs).put("t", w.text))
+                    }
+                    o.put("words", wa)
+                }
+                arr.put(o)
+            }
+            val json = JSONObject()
+                .put("fp", fp)
+                .put("expires", Long.MAX_VALUE)
+                .put("source", sourceKey)
+                .put("lines", arr)
+            sourceCacheFile(context, fp, sourceKey).writeText(json.toString())
+        } catch (_: Exception) {
+            // 按源缓存写失败不影响本次歌词展示
         }
     }
 }
