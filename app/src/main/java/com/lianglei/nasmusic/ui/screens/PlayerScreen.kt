@@ -30,10 +30,13 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
@@ -47,6 +50,7 @@ import androidx.compose.ui.res.stringResource
 import com.lianglei.nasmusic.R
 import com.lianglei.nasmusic.data.LyricsDebugLog
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.withStyle
@@ -2155,6 +2159,10 @@ private fun LyricPanelContent(
                                     }
                                 }
                                 val smoothFill = fillAnim.value
+                                // 上层白字自身的排版结果，用于多行时按行构造裁剪区域
+                                var lyricLayout by remember(line) {
+                                    mutableStateOf<TextLayoutResult?>(null)
+                                }
                                 Box(Modifier.fillMaxWidth()) {
                                     // 底层：未唱部分（半透明灰）
                                     Text(
@@ -2165,17 +2173,54 @@ private fun LyricPanelContent(
                                         maxLines = Int.MAX_VALUE,
                                         modifier = Modifier.fillMaxWidth()
                                     )
-                                    // 上层：已唱部分（纯白），按进度从左裁剪，与底层完全重叠
+                                    // 上层：已唱部分（纯白）。按 Text 实际排版逐行构造裁剪区域：
+                                    // 已唱完的行整行显示、当前行裁到当前字符 x、未唱的行完全不显示，
+                                    // 避免多行时一个水平矩形把第二行左半也同步染白。
                                     Text(
                                         displayText,
                                         color = Color.White,
                                         fontSize = 20.sp,
                                         fontWeight = FontWeight.Bold,
                                         maxLines = Int.MAX_VALUE,
+                                        onTextLayout = { lyricLayout = it },
                                         modifier = Modifier
                                             .fillMaxWidth()
                                             .drawWithContent {
-                                                clipRect(right = size.width * smoothFill) {
+                                                val endOffset =
+                                                    (smoothFill * displayText.length).roundToInt()
+                                                        .coerceIn(0, displayText.length)
+                                                val layout = lyricLayout
+                                                if (layout == null) {
+                                                    // 首次布局完成前的兜底：按组件宽度水平裁剪（仅一帧）
+                                                    clipRect(right = size.width * smoothFill) {
+                                                        this@drawWithContent.drawContent()
+                                                    }
+                                                    return@drawWithContent
+                                                }
+                                                val clip = Path()
+                                                for (li in 0 until layout.lineCount) {
+                                                    val lineStart = layout.getLineStart(li)
+                                                    val lineEnd = layout.getLineEnd(li)
+                                                    if (lineEnd <= lineStart) continue
+                                                    val top = layout.getLineTop(li)
+                                                    val bottom = layout.getLineBottom(li)
+                                                    val left = layout.getLineLeft(li)
+                                                    val right = layout.getLineRight(li)
+                                                    when {
+                                                        endOffset >= lineEnd ->
+                                                            clip.addRect(Rect(left, top, right, bottom))
+                                                        endOffset > lineStart -> {
+                                                            val x = layout
+                                                                .getHorizontalPosition(
+                                                                    endOffset.coerceAtMost(lineEnd),
+                                                                    true
+                                                                )
+                                                                .coerceAtLeast(left)
+                                                            clip.addRect(Rect(left, top, x, bottom))
+                                                        }
+                                                    }
+                                                }
+                                                clipPath(clip) {
                                                     this@drawWithContent.drawContent()
                                                 }
                                             }
