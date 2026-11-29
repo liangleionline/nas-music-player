@@ -43,6 +43,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import com.lianglei.nasmusic.R
+import com.lianglei.nasmusic.data.LyricsDebugLog
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -384,12 +385,15 @@ fun PlayerScreen(onOpenQueue: () -> Unit = {}, backgroundRunning: Boolean = true
     LaunchedEffect(song?.id, autoMatchEnabled) {
         val currentSong = song
         if (currentSong == null) {
+            LyricsDebugLog.d("EFFECT", "song=null，清空歌词并返回")
             lrcLines = emptyList(); lyricSource = ""
             candidates = emptyList(); selectedSourceKey = null
             userPicked = false
             lyricsLoading = false
             return@LaunchedEffect
         }
+        val effT0 = System.currentTimeMillis()
+        fun effMs() = System.currentTimeMillis() - effT0
         // 切歌先清空候选与选中（lrcLines 保留上一首直到新结果替换，避免歌词面板整块消失）
         candidates = emptyList(); selectedSourceKey = null
         userPicked = false
@@ -398,6 +402,12 @@ fun PlayerScreen(onOpenQueue: () -> Unit = {}, backgroundRunning: Boolean = true
         // 用户上次手动选择的来源（按歌曲指纹持久化）；没有则走自动匹配 + 本地兜底
         val savedKey = LyricSourcePrefs.getChoice(ctx, OnlineLyricsMatcher.songFingerprint(currentSong))
         val isNasStream = currentSong.data.startsWith("http://") || currentSong.data.startsWith("https://")
+        LyricsDebugLog.d(
+            "EFFECT",
+            "start +${effMs()}ms id=${currentSong.id} title=${currentSong.title} artist=${currentSong.artist} " +
+                "isNas=$isNasStream savedKey=$savedKey autoMatch=$autoMatchEnabled fileSize=${currentSong.fileSize} " +
+                "data=${currentSong.data}"
+        )
 
         // v1.5.46：三个来源真正并行，谁先返回有效歌词谁先上屏；慢的 NAS 内嵌 Range 不再阻塞
         // 在线磁盘缓存命中与本地侧车。在线网络结果回来后按“未手动锁定本地源”规则替换本地显示。
@@ -405,6 +415,8 @@ fun PlayerScreen(onOpenQueue: () -> Unit = {}, backgroundRunning: Boolean = true
 
         // 来源一：同名 .ttml / .lrc 本地侧车（仅本地文件歌曲；NAS 的 data 是 URL，File(url) 永远不存在，直接跳过）
         launch(Dispatchers.IO) {
+            val t0 = System.currentTimeMillis()
+            LyricsDebugLog.d("SIDE", "start isNas=$isNasStream")
             val sidecar = runCatching {
                 if (isNasStream) {
                     emptyList()
@@ -436,24 +448,36 @@ fun PlayerScreen(onOpenQueue: () -> Unit = {}, backgroundRunning: Boolean = true
                     }
                 }
             }.getOrNull() ?: emptyList()
+            LyricsDebugLog.d("SIDE", "done +${System.currentTimeMillis() - t0}ms candidates=${sidecar.map { it.key }}")
             events.send(LyricLoadEvent.Sidecar(sidecar))
         }
 
         // 来源二：音频内嵌歌词（本地读标签区 / 飞牛 URL Range 读头尾，带磁盘缓存）；独立任务，慢也不阻塞其他来源
         launch(Dispatchers.IO) {
+            val t0 = System.currentTimeMillis()
+            LyricsDebugLog.d("EMB", "start")
             val embedded = runCatching {
                 val raw = readEmbeddedLyricsCached(currentSong, ctx)
+                LyricsDebugLog.d("EMB", "readCached +${System.currentTimeMillis() - t0}ms rawLen=${raw.length}")
                 if (raw.isNotBlank()) parseLyricsAuto(raw).splitLyricLines().takeIf { it.isNotEmpty() } else null
-            }.getOrNull()
+            }.onFailure { LyricsDebugLog.d("EMB", "ERROR ${it.javaClass.simpleName}: ${it.message}") }.getOrNull()
             val cand = embedded?.let {
                 LyricCandidate("embedded", "内嵌歌词", it, false, it.any { w -> w.words.isNotEmpty() })
             }
+            LyricsDebugLog.d("EMB", "done +${System.currentTimeMillis() - t0}ms lines=${embedded?.size ?: 0} cand=${cand != null}")
             events.send(LyricLoadEvent.Embedded(cand))
         }
 
         // 来源三：在线歌词。上次手动选过在线源则优先该源（缓存命中不联网，失败回退全局最佳，不受自动开关限制）；
         // 否则开关开启时走自动最佳（内部先读磁盘缓存），开关关闭则不联网。
         launch(Dispatchers.IO) {
+            val t0 = System.currentTimeMillis()
+            val branch = when {
+                savedKey != null && savedKey in onlineKeys -> "source:$savedKey"
+                autoMatchEnabled -> "auto"
+                else -> "disabled"
+            }
+            LyricsDebugLog.d("ONLINE", "start branch=$branch")
             val online = runCatching {
                 when {
                     savedKey != null && savedKey in onlineKeys ->
@@ -462,7 +486,11 @@ fun PlayerScreen(onOpenQueue: () -> Unit = {}, backgroundRunning: Boolean = true
                         OnlineLyricsMatcher.match(ctx, currentSong)
                     else -> null
                 }
-            }.getOrNull()
+            }.onFailure { LyricsDebugLog.d("ONLINE", "ERROR ${it.javaClass.simpleName}: ${it.message}") }.getOrNull()
+            LyricsDebugLog.d(
+                "ONLINE",
+                "done +${System.currentTimeMillis() - t0}ms source=${online?.sourceKey} lines=${online?.lines?.size ?: 0}"
+            )
             events.send(LyricLoadEvent.Online(online))
         }
 
@@ -485,23 +513,31 @@ fun PlayerScreen(onOpenQueue: () -> Unit = {}, backgroundRunning: Boolean = true
         }
 
         fun showLocal(pick: LyricCandidate) {
-            if (userPicked) return
+            if (userPicked) {
+                LyricsDebugLog.d("DECIDE", "showLocal 被 userPicked 拦截 key=${pick.key} +${effMs()}ms")
+                return
+            }
             displayedKey = pick.key
             lyricsLoading = false
             candidates = rebuildCandidates()
             selectedSourceKey = pick.key
             lrcLines = pick.lines
             lyricSource = pick.key.uppercase()
+            LyricsDebugLog.d("SHOW", "本地歌词上屏 key=${pick.key} lines=${pick.lines.size} +${effMs()}ms")
         }
 
         fun showOnline(m: OnlineMatch) {
-            if (userPicked) return
+            if (userPicked) {
+                LyricsDebugLog.d("DECIDE", "showOnline 被 userPicked 拦截 source=${m.sourceKey} +${effMs()}ms")
+                return
+            }
             displayedKey = m.sourceKey
             lyricsLoading = false
             candidates = rebuildCandidates()
             selectedSourceKey = m.sourceKey
             lrcLines = m.lines
             lyricSource = m.sourceKey.uppercase()
+            LyricsDebugLog.d("SHOW", "在线歌词上屏 source=${m.sourceKey} lines=${m.lines.size} +${effMs()}ms")
         }
 
         // 按当前已到达来源决定上屏：
@@ -510,16 +546,24 @@ fun PlayerScreen(onOpenQueue: () -> Unit = {}, backgroundRunning: Boolean = true
         fun decideDisplay() {
             if (userPicked) return
             val savedLocal = savedKey != null && savedKey !in onlineKeys
-            if (savedLocal) {
-                localCandidates.firstOrNull { it.key == savedKey }?.let { showLocal(it) }
-                return
-            }
             val online = onlineMatch
-            if (online != null && online.lines.isNotEmpty()) {
-                showOnline(online)
+            val onlineValid = online != null && online.lines.isNotEmpty()
+            LyricsDebugLog.d(
+                "DECIDE",
+                "savedLocal=$savedLocal savedKey=$savedKey onlineValid=$onlineValid " +
+                    "localKeys=${localCandidates.map { it.key }} displayed=$displayedKey +${effMs()}ms"
+            )
+            if (savedLocal) {
+                val pick = localCandidates.firstOrNull { it.key == savedKey }
+                if (pick != null) showLocal(pick) else LyricsDebugLog.d("DECIDE", "等待本地源 $savedKey 到达，暂不上屏")
                 return
             }
-            localCandidates.firstOrNull()?.let { showLocal(it) }
+            if (onlineValid) {
+                showOnline(online!!)
+                return
+            }
+            val firstLocal = localCandidates.firstOrNull()
+            if (firstLocal != null) showLocal(firstLocal) else LyricsDebugLog.d("DECIDE", "暂无可用本地/在线歌词，保持加载态")
         }
 
         var received = 0
@@ -527,19 +571,25 @@ fun PlayerScreen(onOpenQueue: () -> Unit = {}, backgroundRunning: Boolean = true
             val ev = events.receive()
             received++
             // 切歌竞态保护：IO 期间协程可能被取消，或返回时已切到别的歌，旧结果不得覆盖新歌
-            if (song?.id != currentSong.id) return@LaunchedEffect
+            if (song?.id != currentSong.id) {
+                LyricsDebugLog.d("EFFECT", "切歌竞态保护，丢弃旧结果 received=$received")
+                return@LaunchedEffect
+            }
             when (ev) {
                 is LyricLoadEvent.Sidecar -> {
+                    LyricsDebugLog.d("RECV", "Sidecar #$received keys=${ev.candidates.map { it.key }}")
                     ev.candidates.forEach { c -> if (localCandidates.none { it.key == c.key }) localCandidates.add(c) }
                     decideDisplay()
                 }
                 is LyricLoadEvent.Embedded -> {
+                    LyricsDebugLog.d("RECV", "Embedded #$received candidate=${ev.candidate?.key} lines=${ev.candidate?.lines?.size ?: 0}")
                     if (ev.candidate != null && localCandidates.none { it.key == ev.candidate.key }) {
                         localCandidates.add(ev.candidate)
                     }
                     decideDisplay()
                 }
                 is LyricLoadEvent.Online -> {
+                    LyricsDebugLog.d("RECV", "Online #$received source=${ev.match?.sourceKey} lines=${ev.match?.lines?.size ?: 0}")
                     onlineMatch = ev.match
                     decideDisplay()
                 }
@@ -549,11 +599,13 @@ fun PlayerScreen(onOpenQueue: () -> Unit = {}, backgroundRunning: Boolean = true
         // 三个来源都已结束：loading 一定结束；仍无任何歌词则明确显示“暂无歌词”，避免一直转圈或残留上一首
         if (song?.id != currentSong.id) return@LaunchedEffect
         lyricsLoading = false
+        LyricsDebugLog.d("EFFECT", "三源结束 displayed=$displayedKey userPicked=$userPicked total=${effMs()}ms")
         if (displayedKey == null && !userPicked) {
             val online = onlineMatch
             if (online != null && online.lines.isNotEmpty()) {
                 showOnline(online)
             } else {
+                LyricsDebugLog.d("EFFECT", "无任何歌词，清空显示“暂无歌词”")
                 candidates = emptyList()
                 selectedSourceKey = null
                 lrcLines = emptyList()
@@ -562,6 +614,14 @@ fun PlayerScreen(onOpenQueue: () -> Unit = {}, backgroundRunning: Boolean = true
         } else if (displayedKey != null) {
             candidates = rebuildCandidates()
         }
+    }
+
+    // v1.5.48：记录 UI 层歌词加载态/行数/来源翻转，用于核对“屏幕为何先显示正在匹配”
+    LaunchedEffect(lyricsLoading, lrcLines.size, selectedSourceKey) {
+        LyricsDebugLog.d(
+            "UI",
+            "state lyricsLoading=$lyricsLoading lines=${lrcLines.size} source=$selectedSourceKey"
+        )
     }
 
     // 手动切换来源：更新当前歌词与左下角标签，并按歌曲持久化用户最终选择（v1.5.42）。
@@ -986,19 +1046,24 @@ private fun android.content.Context.findActivity(): android.app.Activity? {
  * 内嵌歌词原样缓存（纯文本/LRC/TTML），解析统一走 parseLyricsAuto；纯文本兜底补时间戳在解析层完成。
  */
 internal suspend fun readEmbeddedLyricsCached(song: Song, ctx: android.content.Context): String {
+    val t0 = System.currentTimeMillis()
     // v1.5.47：内嵌歌词缓存改到持久私有目录 filesDir/lyrics_embedded（旧版在 cacheDir/lyrics，
     // 会被系统/手机管家清理，导致冷启动只能重新走 NAS 网络 Range 读标签、长时间转圈）。
     val cacheDir = File(ctx.filesDir, "lyrics_embedded")
     val cacheFile = File(cacheDir, lyricCacheName(song) + ".txt")
+    LyricsDebugLog.d("EMB-CACHE", "cacheFile=${cacheFile.absolutePath} exists=${cacheFile.exists()} fileSize=${song.fileSize}")
     // 首次升级：把旧 cacheDir/lyrics 里的同名缓存一次性搬过来，已读过的歌不重新联网
     migrateLegacyEmbeddedCache(ctx, cacheFile)
     if (cacheFile.exists()) {
         val raw = runCatching { cacheFile.readText() }.getOrNull().orEmpty()
         // 命中即返回（纯本地判定，不再发网络校验总长），保证冷启动毫秒级上屏
         val cached = usableCachedLyrics(song, raw)
+        LyricsDebugLog.d("EMB-CACHE", "readLocal rawLen=${raw.length} usable=${cached != null} +${System.currentTimeMillis() - t0}ms")
         if (cached != null) return cached
     }
+    LyricsDebugLog.d("EMB-CACHE", "缓存未命中/失效，开始网络读取内嵌标签 +${System.currentTimeMillis() - t0}ms")
     val lyrics = readEmbeddedLyrics(song)
+    LyricsDebugLog.d("EMB-CACHE", "networkRead done len=${lyrics.length} +${System.currentTimeMillis() - t0}ms")
     if (lyrics.isNotEmpty()) {
         // 原子写，避免写一半被杀留下截断文件；total 仅作记录写 0，本地写盘不阻塞返回
         runCatching {

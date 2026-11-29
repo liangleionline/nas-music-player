@@ -18,6 +18,8 @@ class App : Application(), ImageLoaderFactory {
     override fun onCreate() {
         super.onCreate()
         instance = this
+        // v1.5.48：歌词上屏时序诊断日志，实时写到 Download/NASMusic，供复现回传定位
+        com.lianglei.nasmusic.data.LyricsDebugLog.init(this)
         com.lianglei.nasmusic.data.SourceManager.init(this)
         com.lianglei.nasmusic.data.StatsStore.init(this)
         com.lianglei.nasmusic.data.SortPrefs.init(this)
