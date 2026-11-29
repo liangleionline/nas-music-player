@@ -65,6 +65,7 @@ import com.lianglei.nasmusic.data.Song
 import com.lianglei.nasmusic.data.LyricMatchPrefs
 import com.lianglei.nasmusic.data.LyricSourcePrefs
 import com.lianglei.nasmusic.lyrics.OnlineLyricsMatcher
+import com.lianglei.nasmusic.lyrics.OnlineMatch
 import coil.transform.Transformation
 import android.graphics.Bitmap
 import android.graphics.drawable.BitmapDrawable
@@ -76,6 +77,7 @@ import android.widget.Toast
 import com.lianglei.nasmusic.player.PlayMode
 import com.lianglei.nasmusic.player.PlayerManager
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -111,6 +113,13 @@ data class LyricCandidate(
     val online: Boolean,
     val wordByWord: Boolean,
 )
+
+/** 歌词加载三来源事件（v1.5.46 并行竞速）：本地侧车(ttml/lrc) / 音频内嵌 / 在线匹配 */
+private sealed class LyricLoadEvent {
+    data class Sidecar(val candidates: List<LyricCandidate>) : LyricLoadEvent()
+    data class Embedded(val candidate: LyricCandidate?) : LyricLoadEvent()
+    data class Online(val match: OnlineMatch?) : LyricLoadEvent()
+}
 
 /** 逐字歌词拼接时判断相邻词是否需要补空格（英文按词切分、词间无空格；中文按字不补） */
 private fun needsLyricWordSpace(prev: Char, curr: Char): Boolean {
@@ -388,130 +397,170 @@ fun PlayerScreen(onOpenQueue: () -> Unit = {}, backgroundRunning: Boolean = true
         val onlineKeys = setOf("netease", "qq", "kugou")
         // 用户上次手动选择的来源（按歌曲指纹持久化）；没有则走自动匹配 + 本地兜底
         val savedKey = LyricSourcePrefs.getChoice(ctx, OnlineLyricsMatcher.songFingerprint(currentSong))
+        val isNasStream = currentSong.data.startsWith("http://") || currentSong.data.startsWith("https://")
 
-        // 本地三源并行收集（同名 .ttml > 同名 .lrc > 内嵌标签）。
-        // 三者互不阻塞：NAS 歌曲的内嵌要走网络 Range 读头尾，不能拖住本地文件侧车先上屏。
-        val localDeferred = async(Dispatchers.IO) {
-            supervisorScope {
-                val file = File(currentSong.data)
-                val ttmlFile = File(file.parentFile, file.nameWithoutExtension + ".ttml")
-                val lrcFile = File(file.parentFile, file.nameWithoutExtension + ".lrc")
-                val dTtml = async {
-                    runCatching {
-                        if (ttmlFile.exists()) {
-                            parseLyricsAuto(ttmlFile.readText()).splitLyricLines().takeIf { it.isNotEmpty() }
-                        } else null
-                    }.getOrNull()
+        // v1.5.46：三个来源真正并行，谁先返回有效歌词谁先上屏；慢的 NAS 内嵌 Range 不再阻塞
+        // 在线磁盘缓存命中与本地侧车。在线网络结果回来后按“未手动锁定本地源”规则替换本地显示。
+        val events = Channel<LyricLoadEvent>(Channel.UNLIMITED)
+
+        // 来源一：同名 .ttml / .lrc 本地侧车（仅本地文件歌曲；NAS 的 data 是 URL，File(url) 永远不存在，直接跳过）
+        launch(Dispatchers.IO) {
+            val sidecar = runCatching {
+                if (isNasStream) {
+                    emptyList()
+                } else {
+                    supervisorScope {
+                        val file = File(currentSong.data)
+                        val ttmlFile = File(file.parentFile, file.nameWithoutExtension + ".ttml")
+                        val lrcFile = File(file.parentFile, file.nameWithoutExtension + ".lrc")
+                        val dTtml = async {
+                            runCatching {
+                                if (ttmlFile.exists()) {
+                                    parseLyricsAuto(ttmlFile.readText()).splitLyricLines().takeIf { it.isNotEmpty() }
+                                } else null
+                            }.getOrNull()
+                        }
+                        val dLrc = async {
+                            runCatching {
+                                if (lrcFile.exists()) {
+                                    parseLrc(lrcFile.readText()).splitLyricLines().takeIf { it.isNotEmpty() }
+                                } else null
+                            }.getOrNull()
+                        }
+                        val ttml = dTtml.await()
+                        val lrc = dLrc.await()
+                        buildList {
+                            if (ttml != null) add(LyricCandidate("ttml", "TTML 文件", ttml, false, ttml.any { it.words.isNotEmpty() }))
+                            if (lrc != null) add(LyricCandidate("lrc", "LRC 文件", lrc, false, lrc.any { it.words.isNotEmpty() }))
+                        }
+                    }
                 }
-                val dLrc = async {
-                    runCatching {
-                        if (lrcFile.exists()) {
-                            parseLrc(lrcFile.readText()).splitLyricLines().takeIf { it.isNotEmpty() }
-                        } else null
-                    }.getOrNull()
-                }
-                val dEmbedded = async {
-                    runCatching {
-                        val raw = readEmbeddedLyricsCached(currentSong, ctx) // 本地读标签区 / 飞牛 URL Range 读头尾，带磁盘缓存
-                        if (raw.isNotBlank()) parseLyricsAuto(raw).splitLyricLines().takeIf { it.isNotEmpty() } else null
-                    }.getOrNull()
-                }
-                val ttml = dTtml.await()
-                val lrc = dLrc.await()
-                val embedded = dEmbedded.await()
-                buildList {
-                    if (ttml != null) add(LyricCandidate("ttml", "TTML 文件", ttml, false, ttml.any { it.words.isNotEmpty() }))
-                    if (lrc != null) add(LyricCandidate("lrc", "LRC 文件", lrc, false, lrc.any { it.words.isNotEmpty() }))
-                    if (embedded != null) add(LyricCandidate("embedded", "内嵌歌词", embedded, false, embedded.any { it.words.isNotEmpty() }))
-                }
+            }.getOrNull() ?: emptyList()
+            events.send(LyricLoadEvent.Sidecar(sidecar))
+        }
+
+        // 来源二：音频内嵌歌词（本地读标签区 / 飞牛 URL Range 读头尾，带磁盘缓存）；独立任务，慢也不阻塞其他来源
+        launch(Dispatchers.IO) {
+            val embedded = runCatching {
+                val raw = readEmbeddedLyricsCached(currentSong, ctx)
+                if (raw.isNotBlank()) parseLyricsAuto(raw).splitLyricLines().takeIf { it.isNotEmpty() } else null
+            }.getOrNull()
+            val cand = embedded?.let {
+                LyricCandidate("embedded", "内嵌歌词", it, false, it.any { w -> w.words.isNotEmpty() })
             }
-        }
-        // 在线自动最佳后台并行启动，不阻塞本地先上屏；开关关闭时为 null
-        val autoOnlineDeferred = async(Dispatchers.IO) {
-            if (autoMatchEnabled) {
-                runCatching { OnlineLyricsMatcher.match(ctx, currentSong) }.getOrNull()
-            } else null
+            events.send(LyricLoadEvent.Embedded(cand))
         }
 
-        // 1) 本地歌词先上屏（不等在线匹配）；若加载期间用户已手动选择，则只更新候选列表、不覆盖当前显示
-        val local = localDeferred.await()
-        // 切歌竞态保护：IO 期间协程可能被取消，或返回时已切到别的歌，旧结果不得覆盖新歌
-        if (song?.id != currentSong.id) return@LaunchedEffect
-        if (local.isNotEmpty()) {
-            candidates = local
+        // 来源三：在线歌词。上次手动选过在线源则优先该源（缓存命中不联网，失败回退全局最佳，不受自动开关限制）；
+        // 否则开关开启时走自动最佳（内部先读磁盘缓存），开关关闭则不联网。
+        launch(Dispatchers.IO) {
+            val online = runCatching {
+                when {
+                    savedKey != null && savedKey in onlineKeys ->
+                        OnlineLyricsMatcher.matchSource(ctx, currentSong, savedKey)
+                    autoMatchEnabled ->
+                        OnlineLyricsMatcher.match(ctx, currentSong)
+                    else -> null
+                }
+            }.getOrNull()
+            events.send(LyricLoadEvent.Online(online))
+        }
+
+        // 单消费者串行处理三个来源结果，避免并发写 Compose 状态；切歌竞态保护
+        val localCandidates = mutableListOf<LyricCandidate>()
+        var onlineMatch: OnlineMatch? = null
+        var displayedKey: String? = null
+
+        fun onlineCandidate(m: OnlineMatch): LyricCandidate = LyricCandidate(
+            key = m.sourceKey,
+            label = onlineSourceLabel(m.sourceKey),
+            lines = m.lines,
+            online = true,
+            wordByWord = m.lines.any { l -> l.words.isNotEmpty() }
+        )
+
+        fun rebuildCandidates(): List<LyricCandidate> {
+            val onlineCand = onlineMatch?.takeIf { it.lines.isNotEmpty() }?.let { onlineCandidate(it) }
+            return (listOfNotNull(onlineCand) + localCandidates).distinctBy { it.key }
+        }
+
+        fun showLocal(pick: LyricCandidate) {
+            if (userPicked) return
+            displayedKey = pick.key
             lyricsLoading = false
-            if (!userPicked) {
-                // 若用户上次选的是本地源且仍存在，优先恢复；否则按 TTML>LRC>内嵌 取第一个
-                val pickKey = savedKey?.takeIf { k -> local.any { it.key == k } } ?: local.first().key
-                val pick = local.first { it.key == pickKey }
-                selectedSourceKey = pick.key
-                lrcLines = pick.lines
-                lyricSource = pick.key.uppercase()
-            }
+            candidates = rebuildCandidates()
+            selectedSourceKey = pick.key
+            lrcLines = pick.lines
+            lyricSource = pick.key.uppercase()
         }
 
-        // 2) 用户上次手动选择的是在线源：按该源独立缓存优先恢复（缓存命中不联网），未命中再并行抓取。
-        //    恢复成功后直接采用，不再被自动最佳覆盖；失败则落到下面的自动匹配 / 本地兜底。
-        if (savedKey != null && savedKey in onlineKeys) {
-            val picked = withContext(Dispatchers.IO) {
-                runCatching { OnlineLyricsMatcher.matchSource(ctx, currentSong, savedKey) }.getOrNull()
-            }
-            if (song?.id != currentSong.id) return@LaunchedEffect
-            if (picked != null && picked.lines.isNotEmpty()) {
-                lyricsLoading = false
-                val cand = LyricCandidate(
-                    key = picked.sourceKey,
-                    label = onlineSourceLabel(picked.sourceKey),
-                    lines = picked.lines,
-                    online = true,
-                    wordByWord = picked.lines.any { l -> l.words.isNotEmpty() }
-                )
-                candidates = listOf(cand) + local.filter { it.key != cand.key }
-                if (!userPicked) {
-                    selectedSourceKey = cand.key
-                    lrcLines = cand.lines
-                    lyricSource = cand.key.uppercase()
-                    return@LaunchedEffect
-                }
-            }
+        fun showOnline(m: OnlineMatch) {
+            if (userPicked) return
+            displayedKey = m.sourceKey
+            lyricsLoading = false
+            candidates = rebuildCandidates()
+            selectedSourceKey = m.sourceKey
+            lrcLines = m.lines
+            lyricSource = m.sourceKey.uppercase()
         }
 
-        // 用户上次选的是本地源且本地候选仍在：步骤1 已按其选择恢复，跳过自动在线覆盖（尊重手动选择）。
-        // 其余情况（从未选择 / 在线源恢复失败 / 本地源文件缺失）才让自动在线最佳兜底。
-        val userLocalRestored = savedKey != null && savedKey !in onlineKeys && local.any { it.key == savedKey }
-        // 3) 无用户在线选择（或指定在线源恢复失败）：在线自动最佳成功后替换本地显示，失败则保留已上屏的本地歌词
-        if (autoMatchEnabled && !userLocalRestored) {
-            val online = autoOnlineDeferred.await()
-            if (song?.id != currentSong.id) return@LaunchedEffect
+        // 按当前已到达来源决定上屏：
+        // - 用户上次明确选了本地源：在线只作候选不抢显，优先恢复该本地源；该源未到达前不抢先显示在线。
+        // - 其余情况（从未选择 / 上次选在线源）：在线成功优先（磁盘缓存命中也秒出），否则本地先上屏。
+        fun decideDisplay() {
+            if (userPicked) return
+            val savedLocal = savedKey != null && savedKey !in onlineKeys
+            if (savedLocal) {
+                localCandidates.firstOrNull { it.key == savedKey }?.let { showLocal(it) }
+                return
+            }
+            val online = onlineMatch
             if (online != null && online.lines.isNotEmpty()) {
-                lyricsLoading = false
-                val cand = LyricCandidate(
-                    key = online.sourceKey,
-                    label = onlineSourceLabel(online.sourceKey),
-                    lines = online.lines,
-                    online = true,
-                    wordByWord = online.lines.any { l -> l.words.isNotEmpty() }
-                )
-                candidates = listOf(cand) + local.filter { it.key != cand.key }
-                if (!userPicked) {
-                    selectedSourceKey = cand.key
-                    lrcLines = cand.lines
-                    lyricSource = cand.key.uppercase()
+                showOnline(online)
+                return
+            }
+            localCandidates.firstOrNull()?.let { showLocal(it) }
+        }
+
+        var received = 0
+        while (received < 3) {
+            val ev = events.receive()
+            received++
+            // 切歌竞态保护：IO 期间协程可能被取消，或返回时已切到别的歌，旧结果不得覆盖新歌
+            if (song?.id != currentSong.id) return@LaunchedEffect
+            when (ev) {
+                is LyricLoadEvent.Sidecar -> {
+                    ev.candidates.forEach { c -> if (localCandidates.none { it.key == c.key }) localCandidates.add(c) }
+                    decideDisplay()
                 }
-            } else if (local.isEmpty() && !userPicked) {
-                // 无本地且在线失败：清空可能残留的上一首歌词，明确显示"暂无歌词"
-                lyricsLoading = false
+                is LyricLoadEvent.Embedded -> {
+                    if (ev.candidate != null && localCandidates.none { it.key == ev.candidate.key }) {
+                        localCandidates.add(ev.candidate)
+                    }
+                    decideDisplay()
+                }
+                is LyricLoadEvent.Online -> {
+                    onlineMatch = ev.match
+                    decideDisplay()
+                }
+            }
+        }
+
+        // 三个来源都已结束：loading 一定结束；仍无任何歌词则明确显示“暂无歌词”，避免一直转圈或残留上一首
+        if (song?.id != currentSong.id) return@LaunchedEffect
+        lyricsLoading = false
+        if (displayedKey == null && !userPicked) {
+            val online = onlineMatch
+            if (online != null && online.lines.isNotEmpty()) {
+                showOnline(online)
+            } else {
                 candidates = emptyList()
                 selectedSourceKey = null
                 lrcLines = emptyList()
                 lyricSource = ""
             }
-        } else if (local.isEmpty() && !userPicked) {
-            lyricsLoading = false
-            candidates = emptyList()
-            selectedSourceKey = null
-            lrcLines = emptyList()
-            lyricSource = ""
+        } else if (displayedKey != null) {
+            candidates = rebuildCandidates()
         }
     }
 
@@ -974,9 +1023,14 @@ private suspend fun usableCachedLyrics(song: Song, raw: String): String? {
     val total = head.substringAfter("total=", "").substringBefore(' ').trim().toLongOrNull() ?: 0L
     // 一、曲库里记的文件大小对不上（重新同步过曲库）→ 文件早被替换了
     if (size > 0 && song.fileSize > 0 && size != song.fileSize) return null
-    // 二、server 端当前总长对不上 → 文件被替换过（改内嵌歌词通常会让文件长度变化）
-    val nowTotal = sourceTotalBytes(song)
-    if (total > 0 && nowTotal != null && nowTotal > 0 && nowTotal != total) return null
+    // 二、server 端当前总长对不上 → 文件被替换过（改内嵌歌词通常会让文件长度变化）。
+    // v1.5.46：曲库文件大小一致（size 与 fileSize 都 >0 且相等）时直接用缓存正文，不再每次发
+    // Range bytes=0-0 校验总长——NAS 慢网下该请求最长可阻塞数十秒，是冷启动转圈的来源之一；
+    // 仅当曲库大小缺失（size/fileSize 为 0）时才用 server 总长兜底校验。
+    if (size <= 0 || song.fileSize <= 0) {
+        val nowTotal = sourceTotalBytes(song)
+        if (total > 0 && nowTotal != null && nowTotal > 0 && nowTotal != total) return null
+    }
     return body
 }
 

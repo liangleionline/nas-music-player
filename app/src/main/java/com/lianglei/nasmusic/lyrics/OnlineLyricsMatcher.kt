@@ -114,7 +114,10 @@ object OnlineLyricsMatcher {
                 return OnlineMatch(cached.lines, sourceKey)
             }
         }
-        return matchAll(context, song).firstOrNull { it.sourceKey == sourceKey }
+        // 指定源缓存都未命中：一次三源并行，优先取指定源；指定源确实没有时回退全局最佳，
+        // 避免 matchAll 已返回其他优质源却被 firstOrNull 丢弃（v1.5.46）。
+        val all = matchAll(context, song)
+        return all.firstOrNull { it.sourceKey == sourceKey } ?: all.firstOrNull()
     }
 
     /**
@@ -159,14 +162,18 @@ object OnlineLyricsMatcher {
     fun songFingerprint(song: Song): String = fingerprint(song)
 
     private fun fingerprint(song: Song): String {
-        val value = listOf(
-            song.id.toString(),
-            LyricsCandidateScorer.normalize(song.title),
-            LyricsCandidateScorer.normalize(song.artist),
-            LyricsCandidateScorer.normalize(song.album),
-            song.duration.toString(),
-            PROTOCOL_VERSION,
-        ).joinToString("\u0000")
+        // v1.5.46：飞牛 NAS 歌曲（data 为 http 流）的身份用 guid(id)+标题+艺术家+专辑即可，
+        // 不纳入 duration——NAS 列表/歌单/播放后时长字段口径或精度若有差异，会让跨启动指纹抖动、
+        // 缓存 miss 后重新联网；duration 仍照常传给在线候选打分（见 match/matchAll 的 durationMs）。
+        val isNasStream = song.data.startsWith("http://") || song.data.startsWith("https://")
+        val value = buildList {
+            add(song.id.toString())
+            add(LyricsCandidateScorer.normalize(song.title))
+            add(LyricsCandidateScorer.normalize(song.artist))
+            add(LyricsCandidateScorer.normalize(song.album))
+            if (!isNasStream) add(song.duration.toString())
+            add(PROTOCOL_VERSION)
+        }.joinToString("\u0000")
         val digest = MessageDigest.getInstance("SHA-256").digest(value.toByteArray(Charsets.UTF_8))
         return digest.joinToString("") { "%02x".format(it) }
     }
@@ -203,6 +210,20 @@ object OnlineLyricsMatcher {
     }
 
     private data class Cached(val lines: List<LrcLine>, val sourceKey: String)
+
+    /** 原子写缓存：先写 .tmp 再 rename，避免进程在写盘中途被杀导致 JSON 截断、下次读取静默失败而重新联网。 */
+    private fun writeTextAtomic(file: File, text: String) {
+        try {
+            val tmp = File(file.parentFile, file.name + ".tmp")
+            tmp.writeText(text)
+            if (!tmp.renameTo(file)) {
+                runCatching { file.delete() }
+                if (!tmp.renameTo(file)) tmp.copyTo(file, overwrite = true)
+            }
+        } catch (_: Exception) {
+            // 缓存写失败不影响本次歌词展示
+        }
+    }
 
     private fun readCache(context: Context, fp: String): Cached? {
         return try {
@@ -262,7 +283,7 @@ object OnlineLyricsMatcher {
                 .put("expires", Long.MAX_VALUE)
                 .put("source", sourceKey)
                 .put("lines", arr)
-            File(cacheDir(context), "$fp.json").writeText(json.toString())
+            writeTextAtomic(File(cacheDir(context), "$fp.json"), json.toString())
         } catch (_: Exception) {
             // 缓存写失败不影响本次歌词展示
         }
@@ -275,7 +296,7 @@ object OnlineLyricsMatcher {
                 .put("expires", System.currentTimeMillis() + NEGATIVE_CACHE_TTL_MS)
                 .put("source", "")
                 .put("lines", JSONArray())
-            File(cacheDir(context), "$fp.json").writeText(json.toString())
+            writeTextAtomic(File(cacheDir(context), "$fp.json"), json.toString())
         } catch (_: Exception) {
         }
     }
@@ -340,7 +361,7 @@ object OnlineLyricsMatcher {
                 .put("expires", Long.MAX_VALUE)
                 .put("source", sourceKey)
                 .put("lines", arr)
-            sourceCacheFile(context, fp, sourceKey).writeText(json.toString())
+            writeTextAtomic(sourceCacheFile(context, fp, sourceKey), json.toString())
         } catch (_: Exception) {
             // 按源缓存写失败不影响本次歌词展示
         }
