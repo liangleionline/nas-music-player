@@ -104,6 +104,8 @@ object CacheManager {
             File(context.cacheDir, "audio_cache").deleteRecursively()
         }
         File(context.cacheDir, "lyrics").deleteRecursively()
+        // v1.5.47：内嵌歌词缓存已迁到持久私有目录，清缓存时一并删除，改过标签的歌下次重新读取
+        File(context.filesDir, "lyrics_embedded").deleteRecursively()
     }
 }
 

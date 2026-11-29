@@ -986,23 +986,54 @@ private fun android.content.Context.findActivity(): android.app.Activity? {
  * 内嵌歌词原样缓存（纯文本/LRC/TTML），解析统一走 parseLyricsAuto；纯文本兜底补时间戳在解析层完成。
  */
 internal suspend fun readEmbeddedLyricsCached(song: Song, ctx: android.content.Context): String {
-    val cacheDir = File(ctx.cacheDir, "lyrics")
+    // v1.5.47：内嵌歌词缓存改到持久私有目录 filesDir/lyrics_embedded（旧版在 cacheDir/lyrics，
+    // 会被系统/手机管家清理，导致冷启动只能重新走 NAS 网络 Range 读标签、长时间转圈）。
+    val cacheDir = File(ctx.filesDir, "lyrics_embedded")
     val cacheFile = File(cacheDir, lyricCacheName(song) + ".txt")
+    // 首次升级：把旧 cacheDir/lyrics 里的同名缓存一次性搬过来，已读过的歌不重新联网
+    migrateLegacyEmbeddedCache(ctx, cacheFile)
     if (cacheFile.exists()) {
         val raw = runCatching { cacheFile.readText() }.getOrNull().orEmpty()
+        // 命中即返回（纯本地判定，不再发网络校验总长），保证冷启动毫秒级上屏
         val cached = usableCachedLyrics(song, raw)
         if (cached != null) return cached
     }
     val lyrics = readEmbeddedLyrics(song)
     if (lyrics.isNotEmpty()) {
-        try {
+        // 原子写，避免写一半被杀留下截断文件；total 仅作记录写 0，本地写盘不阻塞返回
+        runCatching {
             if (!cacheDir.exists()) cacheDir.mkdirs()
-            val total = sourceTotalBytes(song) ?: 0L
-            cacheFile.writeText("#v3 size=${song.fileSize} total=$total\n" + lyrics)
-        } catch (e: Exception) {
+            writeTextAtomic(cacheFile, "#v3 size=${song.fileSize} total=0\n" + lyrics)
         }
     }
     return lyrics
+}
+
+/** v1.5.47：把旧版 cacheDir/lyrics/<name> 迁移到 filesDir/lyrics_embedded/<name>（仅当目标不存在） */
+private fun migrateLegacyEmbeddedCache(ctx: android.content.Context, target: File) {
+    try {
+        if (target.exists()) return
+        val legacy = File(ctx.cacheDir, "lyrics")
+        val old = File(legacy, target.name)
+        if (old.exists()) {
+            target.parentFile?.mkdirs()
+            old.copyTo(target, overwrite = false)
+        }
+    } catch (_: Exception) {
+    }
+}
+
+/** 先写 .tmp 再原子改名，失败退化为直接写，防止缓存写一半被进程杀死留下截断文件 */
+private fun writeTextAtomic(file: File, text: String) {
+    try {
+        val tmp = File(file.parentFile, file.name + ".tmp")
+        tmp.writeText(text)
+        if (!tmp.renameTo(file)) {
+            runCatching { file.writeText(text) }
+            tmp.delete()
+        }
+    } catch (_: Exception) {
+    }
 }
 
 /** 歌词磁盘缓存文件名：同一首歌（id + 源 URL）固定一个文件，内容变了由文件头指纹判定 */
@@ -1013,37 +1044,18 @@ private fun lyricCacheName(song: Song): String =
  * 缓存文本还能用吗？能用返回歌词正文，否则返回 null 让调用方重新读文件。
  * 头部格式：`#v3 size=<曲库文件大小> total=<服务器当前文件总长>`（任一为 0 表示未知）。
  */
-private suspend fun usableCachedLyrics(song: Song, raw: String): String? {
+private fun usableCachedLyrics(song: Song, raw: String): String? {
     if (raw.isEmpty()) return null
     val head = raw.substringBefore('\n')
     if (!head.startsWith("#v3 ")) return null
     val body = raw.substringAfter('\n', "")
     if (body.isEmpty()) return null
     val size = head.substringAfter("size=", "").substringBefore(' ').trim().toLongOrNull() ?: 0L
-    val total = head.substringAfter("total=", "").substringBefore(' ').trim().toLongOrNull() ?: 0L
-    // 一、曲库里记的文件大小对不上（重新同步过曲库）→ 文件早被替换了
+    // 仅做本地文件大小比对：曲库重新同步后大小变化 → 缓存失效重读。
+    // v1.5.47：fileSize 缺失（飞牛 audioSpec.size 为 0）时直接信任缓存，不再发网络 Range 校验总长，
+    // 避免慢网下 bytes=0-0 阻塞数十秒、歌词迟迟不上屏；文件被替换且大小相同的极端情况可在设置页清缓存。
     if (size > 0 && song.fileSize > 0 && size != song.fileSize) return null
-    // 二、server 端当前总长对不上 → 文件被替换过（改内嵌歌词通常会让文件长度变化）。
-    // v1.5.46：曲库文件大小一致（size 与 fileSize 都 >0 且相等）时直接用缓存正文，不再每次发
-    // Range bytes=0-0 校验总长——NAS 慢网下该请求最长可阻塞数十秒，是冷启动转圈的来源之一；
-    // 仅当曲库大小缺失（size/fileSize 为 0）时才用 server 总长兜底校验。
-    if (size <= 0 || song.fileSize <= 0) {
-        val nowTotal = sourceTotalBytes(song)
-        if (total > 0 && nowTotal != null && nowTotal > 0 && nowTotal != total) return null
-    }
     return body
-}
-
-/** 源文件当前总长：NAS 发一个 `Range: bytes=0-0` 拿 Content-Range；本地直接取文件长度。拿不到返回 null */
-private suspend fun sourceTotalBytes(song: Song): Long? = try {
-    if (song.data.startsWith("http")) {
-        com.lianglei.nasmusic.data.FnApi.fetchRangeTotal(song.data)
-    } else {
-        val f = File(song.data)
-        if (f.exists()) f.length() else null
-    }
-} catch (e: Exception) {
-    null
 }
 
 /** 读取歌曲内嵌歌词（无缓存版）。扩展名判定：本地取 song.data 真实路径；飞牛取 song.folder（相对路径含文件名）。
