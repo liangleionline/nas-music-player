@@ -368,6 +368,8 @@ fun PlayerScreen(onOpenQueue: () -> Unit = {}, backgroundRunning: Boolean = true
     var onlineLoading by remember { mutableStateOf(false) }
     // 用户在本次播放中是否手动改过来源：一旦手动选择，后台自动匹配/懒加载结果不得覆盖其选择（v1.5.42）
     var userPicked by remember { mutableStateOf(false) }
+    // 歌词首屏加载中：本地/在线任一上屏或最终失败前为 true，面板显示“正在匹配”而非误显“暂无歌词”（v1.5.44）
+    var lyricsLoading by remember { mutableStateOf(false) }
     // 在线歌词自动匹配开关（设置页可关，默认开）；开关变化时重新加载当前歌曲歌词
     val autoMatchEnabled by LyricMatchPrefs.enabled.collectAsState()
     LaunchedEffect(song?.id, autoMatchEnabled) {
@@ -376,11 +378,13 @@ fun PlayerScreen(onOpenQueue: () -> Unit = {}, backgroundRunning: Boolean = true
             lrcLines = emptyList(); lyricSource = ""
             candidates = emptyList(); selectedSourceKey = null
             userPicked = false
+            lyricsLoading = false
             return@LaunchedEffect
         }
         // 切歌先清空候选与选中（lrcLines 保留上一首直到新结果替换，避免歌词面板整块消失）
         candidates = emptyList(); selectedSourceKey = null
         userPicked = false
+        lyricsLoading = true
         val onlineKeys = setOf("netease", "qq", "kugou")
         // 用户上次手动选择的来源（按歌曲指纹持久化）；没有则走自动匹配 + 本地兜底
         val savedKey = LyricSourcePrefs.getChoice(ctx, OnlineLyricsMatcher.songFingerprint(currentSong))
@@ -435,6 +439,7 @@ fun PlayerScreen(onOpenQueue: () -> Unit = {}, backgroundRunning: Boolean = true
         if (song?.id != currentSong.id) return@LaunchedEffect
         if (local.isNotEmpty()) {
             candidates = local
+            lyricsLoading = false
             if (!userPicked) {
                 // 若用户上次选的是本地源且仍存在，优先恢复；否则按 TTML>LRC>内嵌 取第一个
                 val pickKey = savedKey?.takeIf { k -> local.any { it.key == k } } ?: local.first().key
@@ -453,6 +458,7 @@ fun PlayerScreen(onOpenQueue: () -> Unit = {}, backgroundRunning: Boolean = true
             }
             if (song?.id != currentSong.id) return@LaunchedEffect
             if (picked != null && picked.lines.isNotEmpty()) {
+                lyricsLoading = false
                 val cand = LyricCandidate(
                     key = picked.sourceKey,
                     label = onlineSourceLabel(picked.sourceKey),
@@ -478,6 +484,7 @@ fun PlayerScreen(onOpenQueue: () -> Unit = {}, backgroundRunning: Boolean = true
             val online = autoOnlineDeferred.await()
             if (song?.id != currentSong.id) return@LaunchedEffect
             if (online != null && online.lines.isNotEmpty()) {
+                lyricsLoading = false
                 val cand = LyricCandidate(
                     key = online.sourceKey,
                     label = onlineSourceLabel(online.sourceKey),
@@ -493,12 +500,14 @@ fun PlayerScreen(onOpenQueue: () -> Unit = {}, backgroundRunning: Boolean = true
                 }
             } else if (local.isEmpty() && !userPicked) {
                 // 无本地且在线失败：清空可能残留的上一首歌词，明确显示"暂无歌词"
+                lyricsLoading = false
                 candidates = emptyList()
                 selectedSourceKey = null
                 lrcLines = emptyList()
                 lyricSource = ""
             }
         } else if (local.isEmpty() && !userPicked) {
+            lyricsLoading = false
             candidates = emptyList()
             selectedSourceKey = null
             lrcLines = emptyList()
@@ -760,6 +769,7 @@ fun PlayerScreen(onOpenQueue: () -> Unit = {}, backgroundRunning: Boolean = true
                         candidates = candidates,
                         selectedKey = selectedSourceKey,
                         onlineLoading = onlineLoading,
+                        lyricsLoading = lyricsLoading,
                         onSelectSource = onSelectSource,
                         onRefreshOnline = refreshOnlineSources,
                     )
@@ -1803,6 +1813,7 @@ private fun LyricPanelContent(
     candidates: List<LyricCandidate>,
     selectedKey: String?,
     onlineLoading: Boolean,
+    lyricsLoading: Boolean,
     onSelectSource: (String) -> Unit,
     onRefreshOnline: (suspend () -> Unit)?,
 ) {
@@ -1819,19 +1830,23 @@ private fun LyricPanelContent(
     // 当前组的高亮行：优先含假名的日文行；纯中文/纯英文歌词组取第一行
     val activeJp = activeGroup.firstOrNull { l -> l.text.any { c -> isKana(c) } } ?: activeGroup.firstOrNull()
 
-    // 歌词列表用 LazyColumn 自动跟随。居中模型（主流歌词实现）：上下 contentPadding=半屏高，
-    // animateScrollToItem(index, 组高/2) 让当前组中心对齐视口中心；scrollOffset 是在 padding 对齐基础上的
-    // 额外上移量（正值继续上移），不能当成目标中心像素（v1.5.41 曾双重叠加导致贴顶，v1.5.42 的像素差在带 padding 时错位跑底）。
+    // 歌词列表用 LazyColumn 自动跟随。居中模型（经典组合）：上下 contentPadding=歌词视口半高，
+    // animateScrollToItem(index)（scrollOffset=0）把目标组锚定在 top padding 内边缘，即视口正中；
+    // 不再额外传组高/2 偏移（正值会把句子继续上移，v1.5.43 真机因此偏上）。
     val lyricListState = rememberLazyListState()
     // 切歌/换来源（lrcLines 引用变化）时先瞬时定位到目标组，避免跨歌长距离平滑滚动
     var lastLyricLinesRef by remember { mutableStateOf<Any?>(null) }
     // 用户手指是否正按在歌词列表上：按住/拖动期间跨句不打断手动浏览；抬起后下一句再自动回中。
     var userTouching by remember { mutableStateOf(false) }
 
+    // 底部来源 chip 悬浮条预留高度：LazyColumn 底部内缩该高度，歌词视口不进入 chip 条带，从布局上杜绝穿字重叠（v1.5.44）
+    val chipReserveDp = 36.dp
     // clipToBounds：歌词自动换行后内容可能高于面板，超出部分裁掉，避免压到下方进度条/控制键
     BoxWithConstraints(Modifier.fillMaxSize().clipToBounds(), contentAlignment = Alignment.TopStart) {
-        // 上下各留视口高度一半的内边距，给首/末组留出滚动到视口中部的余量
-        val halfPadDp = with(LocalDensity.current) { (maxHeight.toPx() * 0.5f).toDp() }
+        // 上下各留歌词视口高度一半的内边距（扣除底部 chip 预留条），给首/末组留出滚动到视口中部的余量
+        val halfPadDp = with(LocalDensity.current) {
+            ((maxHeight.toPx() - chipReserveDp.toPx()).coerceAtLeast(0f) * 0.5f).toDp()
+        }
         // 单一跟随 effect：歌词列表变化（切歌/换源）瞬时居中；同歌跨句时若手指正按在列表上则不打断，
         // 否则平滑把当前组滚到视口正中。key 不含 userTouching：松手本身不触发回中（保留手动浏览），只在下一句判定。
         LaunchedEffect(lrcLines, activeGroupIdx, lyricGroups.size) {
@@ -1841,32 +1856,47 @@ private fun LyricPanelContent(
             if (linesChanged) lastLyricLinesRef = lrcLines
             // 同歌跨句且手指在屏（按住/拖动）：跳过，不打断用户浏览
             if (!linesChanged && userTouching) return@LaunchedEffect
-            // 目标组尚未布局（切歌/换源首帧）时先瞬时滚入视口，再取实测组高
-            var info = lyricListState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == target }
-            if (info == null) {
-                lyricListState.scrollToItem(target)
-                info = lyricListState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == target }
-            }
-            // scrollOffset=组高/2：在 top padding（半屏）对齐基础上再上移半个组高，使组中心落在视口中心
-            val halfOffset = info?.size?.div(2) ?: 0
+            // scrollOffset=0：目标组顶部锚定在 top contentPadding 内边缘（=歌词视口正中）。
+            // 切歌/换源瞬时定位；同歌跨句平滑滚动。
             if (linesChanged) {
-                lyricListState.scrollToItem(target, halfOffset)
+                lyricListState.scrollToItem(target)
             } else {
-                lyricListState.animateScrollToItem(target, halfOffset)
+                lyricListState.animateScrollToItem(target)
             }
         }
         if (lrcLines.isEmpty()) {
-            Text(
-                stringResource(R.string.no_lyrics),
-                color = Color.White.copy(alpha = 0.5f),
-                fontSize = 15.sp,
-                modifier = Modifier.align(Alignment.Center)
-            )
+            if (lyricsLoading) {
+                Column(
+                    modifier = Modifier.align(Alignment.Center),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(22.dp),
+                        color = Color.White.copy(alpha = 0.6f),
+                        strokeWidth = 2.dp
+                    )
+                    Spacer(Modifier.height(10.dp))
+                    Text(
+                        stringResource(R.string.lyrics_loading),
+                        color = Color.White.copy(alpha = 0.5f),
+                        fontSize = 14.sp
+                    )
+                }
+            } else {
+                Text(
+                    stringResource(R.string.no_lyrics),
+                    color = Color.White.copy(alpha = 0.5f),
+                    fontSize = 15.sp,
+                    modifier = Modifier.align(Alignment.Center)
+                )
+            }
         } else {
             LazyColumn(
                 state = lyricListState,
                 modifier = Modifier
                     .fillMaxSize()
+                    // 底部内缩 chip 预留条，歌词滚动视口不进入悬浮来源标签区域，杜绝文字与 chip 重叠
+                    .padding(bottom = chipReserveDp)
                     // 只观察触摸、不消费事件，不影响 LazyColumn 自身上下滑动；
                     // 手指按下/拖动期间 userTouching=true，全部手指抬起后复位（多点触控也覆盖）。
                     .pointerInput(Unit) {

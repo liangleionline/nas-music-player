@@ -18,6 +18,7 @@
     <string name="folder">文件夹</string>
     <string name="default_playlist">歌单</string>
     <string name="no_lyrics">暂无歌词</string>
+    <string name="lyrics_loading">正在匹配歌词…</string>
     <string name="no_songs_in_dir">此目录没有歌曲</string>
     <string name="song_count">%1$d 首</string>
     <string name="duration">时长</string>

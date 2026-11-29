@@ -13,6 +13,9 @@ class LyricsMatchCoordinator(
     sources: List<LyricsSource>,
     private val policy: LyricsMatchPolicy = LyricsMatchPolicy(),
     private val sourceTimeoutMs: Long = 1_800L,
+    // 两阶段整体预算：搜索/抓取各自最多等待这么久，超时取已完成源的结果，避免单个慢源把首屏拖到约 9s（v1.5.44）
+    private val searchStageTimeoutMs: Long = 2_000L,
+    private val fetchStageTimeoutMs: Long = 3_000L,
     private val scorer: LyricsCandidateScorer = LyricsCandidateScorer(policy),
 ) {
     private val sources = sources.distinctBy(LyricsSource::id)
@@ -47,11 +50,18 @@ class LyricsMatchCoordinator(
             request.artists.filter(String::isNotBlank).joinToString(" / ").takeIf(String::isNotBlank)?.let(::add)
             add(request.title)
         }.joinToString(" - ")
-        val searchOutcomes = sources.map { source ->
+        val searchDefs = sources.map { source ->
             async { searchSource(source, primaryKeyword, request) }
-        }.awaitAll()
+        }
+        // 搜索阶段整体预算：超时后只保留已完成源并取消仍在跑的慢源，避免 awaitAll 等满最慢源的两次搜索超时
+        val searchOutcomes = withTimeoutOrNull(searchStageTimeoutMs) { searchDefs.awaitAll() }
+            ?: searchDefs.mapIndexed { i, d ->
+                val done = if (d.isCompleted && !d.isCancelled) runCatching { d.getCompleted() }.getOrNull() else null
+                if (done == null) d.cancel()
+                done ?: SearchOutcome(sources[i], emptyList())
+            }
         val ranked = scorer.score(request, searchOutcomes.flatMap(SearchOutcome::candidates))
-        val fetchOutcomes = sources.map { source ->
+        val fetchDefs = sources.map { source ->
             val sourceCandidates = ranked.asSequence()
                 .filter { it.candidate.source == source.id }
                 .sortedWith(
@@ -62,7 +72,14 @@ class LyricsMatchCoordinator(
                 .take(MAX_FETCH_ATTEMPTS_PER_SOURCE)
                 .toList()
             async { fetchSource(source, sourceCandidates, request) }
-        }.awaitAll()
+        }
+        // 抓取阶段整体预算：每源最多串行抓 N 个候选，慢源超时后用已完成结果，不拖垮全局首屏
+        val fetchOutcomes = withTimeoutOrNull(fetchStageTimeoutMs) { fetchDefs.awaitAll() }
+            ?: fetchDefs.mapIndexed { i, d ->
+                val done = if (d.isCompleted && !d.isCancelled) runCatching { d.getCompleted() }.getOrNull() else null
+                if (done == null) d.cancel()
+                done ?: FetchOutcome()
+            }
 
         AllMatches(
             matches = fetchOutcomes.flatMap(FetchOutcome::matches),

@@ -11,8 +11,8 @@ android {
         applicationId = "com.lianglei.nasmusic"
         minSdk = 26
         targetSdk = 34
-        versionCode = 223
-        versionName = "1.5.43"
+        versionCode = 224
+        versionName = "1.5.44"
     }
 
     buildTypes {
