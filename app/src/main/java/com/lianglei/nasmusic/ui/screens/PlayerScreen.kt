@@ -34,7 +34,9 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInParent
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -105,6 +107,19 @@ data class LyricCandidate(
     val online: Boolean,
     val wordByWord: Boolean,
 )
+
+/** 逐字歌词拼接时判断相邻词是否需要补空格（英文按词切分、词间无空格；中文按字不补） */
+private fun needsLyricWordSpace(prev: Char, curr: Char): Boolean {
+    if (prev.isWhitespace() || curr.isWhitespace()) return false
+    val pWord = prev in 'a'..'z' || prev in 'A'..'Z' || prev in '0'..'9'
+    val cWord = curr in 'a'..'z' || curr in 'A'..'Z' || curr in '0'..'9'
+    if (pWord && cWord) return true
+    if (prev in ".,!?;:" && cWord) return true
+    val pCjk = prev.code in 0x3400..0x9FFF || prev.code in 0xF900..0xFAFF
+    val cCjk = curr.code in 0x3400..0x9FFF || curr.code in 0xF900..0xFAFF
+    if ((pCjk && cWord) || (pWord && cCjk)) return true
+    return false
+}
 
 /**
  * 下采样模糊变换：多次 1/2 缩放（BoxBlur 近似高斯模糊）后放大回原尺寸。
@@ -1721,19 +1736,43 @@ private fun LyricPanelContent(
     // 当前组的高亮行：优先含假名的日文行；纯中文/纯英文歌词组取第一行
     val activeJp = activeGroup.firstOrNull { l -> l.text.any { c -> isKana(c) } } ?: activeGroup.firstOrNull()
 
+    // 当前高亮主行在歌词 Column 内的布局位置/高度，用于把它精确平移到视口垂直中心（替代旧的整体居中：
+    // 旧方案下当前句在渲染窗口内的相对位置随换行数漂移，真机上会偏下）。
+    var activeTopPx by remember { mutableStateOf(0f) }
+    var activeHeightPx by remember { mutableStateOf(0f) }
+    // 测量值由 active 主行的 onGloballyPositioned 持续更新；切歌/换来源后新 active 行重新布局会回调，
+    // 不在此重置（重置可能晚于布局回调导致停在 0、歌词不居中）。
+
     // clipToBounds：歌词自动换行后内容可能高于面板，超出部分裁掉，避免压到下方进度条/控制键
-    Box(Modifier.fillMaxSize().clipToBounds(), contentAlignment = Alignment.Center) {
+    BoxWithConstraints(Modifier.fillMaxSize().clipToBounds(), contentAlignment = Alignment.TopStart) {
+        val viewportHeightPx = with(LocalDensity.current) { maxHeight.toPx() }
+        // 目标平移量：让 active 主行中心对齐视口中心；未测量前不平移（避免首帧跳到 H/2）
+        val targetDy = if (activeTopPx > 0f && activeHeightPx > 0f) {
+            viewportHeightPx / 2f - activeTopPx - activeHeightPx / 2f
+        } else {
+            0f
+        }
+        val animatedDy by animateFloatAsState(
+            targetValue = targetDy,
+            animationSpec = tween(durationMillis = 280, easing = FastOutSlowInEasing),
+            label = "lyricCenterDy"
+        )
         if (lrcLines.isEmpty()) {
-            Text(stringResource(R.string.no_lyrics), color = Color.White.copy(alpha = 0.5f), fontSize = 15.sp)
+            Text(
+                stringResource(R.string.no_lyrics),
+                color = Color.White.copy(alpha = 0.5f),
+                fontSize = 15.sp,
+                modifier = Modifier.align(Alignment.Center)
+            )
         } else {
             Column(
                 Modifier.fillMaxWidth()
-                    .padding(start = 24.dp, end = 24.dp, bottom = if (lyricSource.isNotEmpty()) 42.dp else 0.dp),
-                horizontalAlignment = Alignment.Start,
-                verticalArrangement = Arrangement.Center
+                    .padding(start = 24.dp, end = 24.dp)
+                    .graphicsLayer { translationY = animatedDy },
+                horizontalAlignment = Alignment.Start
             ) {
-                val from = (activeGroupIdx - 3).coerceAtLeast(0)
-                val to = (activeGroupIdx + 3).coerceAtMost(lyricGroups.size - 1)
+                val from = (activeGroupIdx - 5).coerceAtLeast(0)
+                val to = (activeGroupIdx + 5).coerceAtMost(lyricGroups.size - 1)
                 for (gi in from..to) {
                     val g = lyricGroups[gi]
                     for (li in g.indices) {
@@ -1766,9 +1805,20 @@ private fun LyricPanelContent(
                                     ).value
                                 }
                                 val annotated = buildAnnotatedString {
+                                    var lastChar: Char? = null
                                     line.words.forEachIndexed { i, w ->
-                                        withStyle(SpanStyle(color = wordColors[i])) {
-                                            append(w.text)
+                                        val raw = w.text
+                                        // 幂等补空格：词文本已自带前导空格则不重复；否则按相邻词边界补，修复英文逐字连成一坨（中文不补）
+                                        if (raw.isNotEmpty()) {
+                                            val first = raw.first()
+                                            val prev = lastChar
+                                            if (!first.isWhitespace() && prev != null && needsLyricWordSpace(prev, first)) {
+                                                append(' ')
+                                            }
+                                            withStyle(SpanStyle(color = wordColors[i])) {
+                                                append(raw)
+                                            }
+                                            lastChar = raw.last()
                                         }
                                     }
                                 }
@@ -1778,6 +1828,10 @@ private fun LyricPanelContent(
                                     fontWeight = FontWeight.Bold,
                                     maxLines = Int.MAX_VALUE,
                                     modifier = Modifier.fillMaxWidth()
+                                        .onGloballyPositioned { coords ->
+                                            activeTopPx = coords.positionInParent().y
+                                            activeHeightPx = coords.size.height.toFloat()
+                                        }
                                 )
                             } else {
                                 Text(
@@ -1787,6 +1841,10 @@ private fun LyricPanelContent(
                                     fontWeight = FontWeight.Bold,
                                     maxLines = Int.MAX_VALUE,
                                     modifier = Modifier.fillMaxWidth()
+                                        .onGloballyPositioned { coords ->
+                                            activeTopPx = coords.positionInParent().y
+                                            activeHeightPx = coords.size.height.toFloat()
+                                        }
                                 )
                             }
                         } else {

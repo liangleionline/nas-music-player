@@ -89,6 +89,7 @@ object LyricsRawParser {
 
         val words = ArrayList<RawWord>()
         val textBuilder = StringBuilder()
+        var prevWord: String? = null
         markers.forEachIndexed { i, marker ->
             val segStart: Int
             val segEnd: Int
@@ -101,7 +102,10 @@ object LyricsRawParser {
             }
             val wordText = body.substring(segStart, segEnd).trim()
             if (wordText.isEmpty()) return@forEachIndexed
+            val prev = prevWord
+            if (prev != null && needsWordSpace(prev, wordText)) textBuilder.append(' ')
             textBuilder.append(wordText)
+            prevWord = wordText
             val end = marker.end ?: when {
                 i + 1 < markers.size -> markers[i + 1].start
                 lineEnd != null -> lineEnd
@@ -115,6 +119,29 @@ object LyricsRawParser {
         val text = joined.ifBlank { body.trim() }
         return ParsedBody(text, words)
     }
+
+    /**
+     * 逐字拼接时判断相邻两个词之间是否需要补一个空格。
+     * 网易 YRC / QQ QRC / 酷狗 KRC 的英文按单词切分、词段本身不含空格，直接拼接会连成一坨；
+     * 中文按字切分，两侧均为 CJK 时不补。规则：ASCII 词相邻、ASCII 句读标点后接词、中英跨界时补空格。
+     */
+    private fun needsWordSpace(prev: String, curr: String): Boolean {
+        val p = prev.lastOrNull() ?: return false
+        val c = curr.firstOrNull() ?: return false
+        if (p.isWhitespace() || c.isWhitespace()) return false
+        val pWord = p.isAsciiWordChar()
+        val cWord = c.isAsciiWordChar()
+        if (pWord && cWord) return true
+        if (p in ".,!?;:" && cWord) return true
+        if ((p.isCjk() && cWord) || (pWord && c.isCjk())) return true
+        return false
+    }
+
+    private fun Char.isAsciiWordChar(): Boolean =
+        this in 'a'..'z' || this in 'A'..'Z' || this in '0'..'9'
+
+    private fun Char.isCjk(): Boolean =
+        code in 0x3400..0x9FFF || code in 0xF900..0xFAFF
 
     private fun parseHeaderTime(token: String): Pair<Long, Long> {
         return if (token.contains(',')) {
