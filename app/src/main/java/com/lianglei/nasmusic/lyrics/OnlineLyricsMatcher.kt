@@ -108,6 +108,12 @@ object OnlineLyricsMatcher {
         readSourceCache(context, fp, sourceKey)?.let { cached ->
             if (cached.lines.isNotEmpty()) return OnlineMatch(cached.lines, sourceKey)
         }
+        // 按源缓存未命中时，若自动匹配的全局最佳缓存恰好就是用户指定来源，直接复用，避免强制三源联网
+        readCache(context, fp)?.let { cached ->
+            if (cached.lines.isNotEmpty() && cached.sourceKey == sourceKey) {
+                return OnlineMatch(cached.lines, sourceKey)
+            }
+        }
         return matchAll(context, song).firstOrNull { it.sourceKey == sourceKey }
     }
 
@@ -165,8 +171,36 @@ object OnlineLyricsMatcher {
         return digest.joinToString("") { "%02x".format(it) }
     }
 
-    private fun cacheDir(context: Context): File =
-        File(context.cacheDir, "lyrics_online").apply { if (!exists()) mkdirs() }
+    // v1.5.45：在线歌词缓存改放 filesDir（持久私有目录）。旧版放 cacheDir，系统存储紧张或手机管家
+    // 清理缓存时可能被回收，导致冷启动后同一首歌又要重新联网匹配；filesDir 不会被系统缓存清理回收。
+    @Volatile
+    private var legacyCacheMigrated = false
+
+    private fun cacheDir(context: Context): File {
+        val dir = File(context.filesDir, "lyrics_online")
+        if (!dir.exists()) dir.mkdirs()
+        if (!legacyCacheMigrated) {
+            synchronized(this) {
+                if (!legacyCacheMigrated) {
+                    runCatching { migrateLegacyCache(context, dir) }
+                    legacyCacheMigrated = true
+                }
+            }
+        }
+        return dir
+    }
+
+    /** 一次性把旧 cacheDir/lyrics_online 的 JSON 缓存复制到 filesDir，升级后保留已有歌词、不全部重匹配。 */
+    private fun migrateLegacyCache(context: Context, target: File) {
+        val legacy = File(context.cacheDir, "lyrics_online")
+        if (!legacy.exists() || !legacy.isDirectory) return
+        legacy.listFiles()?.forEach { f ->
+            if (f.isFile && f.extension.equals("json", ignoreCase = true)) {
+                val dst = File(target, f.name)
+                if (!dst.exists()) runCatching { f.copyTo(dst, overwrite = false) }
+            }
+        }
+    }
 
     private data class Cached(val lines: List<LrcLine>, val sourceKey: String)
 
