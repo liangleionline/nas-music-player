@@ -27,12 +27,14 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -136,6 +138,55 @@ private fun needsLyricWordSpace(prev: Char, curr: Char): Boolean {
 }
 
 /**
+ * 把逐字歌词行拼接成可显示的纯文本：词间按中英文边界幂等补空格（英文逐字不连成一坨）；
+ * 无逐字时间的行直接用原始文本。供卡拉 OK 双层扫色的上下两层 Text 共用，保证两层换行完全一致。
+ */
+private fun lyricDisplayText(line: LrcLine): String {
+    if (line.words.isEmpty()) return line.text
+    val sb = StringBuilder()
+    var lastChar: Char? = null
+    line.words.forEach { w ->
+        val raw = w.text
+        if (raw.isNotEmpty()) {
+            val first = raw.first()
+            val prev = lastChar
+            if (!first.isWhitespace() && prev != null && needsLyricWordSpace(prev, first)) {
+                sb.append(' ')
+            }
+            sb.append(raw)
+            lastChar = raw.last()
+        }
+    }
+    return sb.toString()
+}
+
+/**
+ * 逐字歌词的连续演唱进度（0..1）：已结束的词按整词长度计入，当前正在唱的词按其时间区间线性插值，
+ * 未开始的词不计。用于卡拉 OK 扫色边界从左到右平滑移动（positionMs 每 500ms 刷新，外层再用 animateFloat 补间）。
+ */
+private fun lyricWordFillFraction(line: LrcLine, posMs: Long): Float {
+    val words = line.words
+    if (words.isEmpty()) return 0f
+    var total = 0f
+    var filled = 0f
+    for (w in words) {
+        val len = w.text.length.coerceAtLeast(1)
+        total += len
+        when {
+            posMs >= w.endMs -> filled += len
+            posMs >= w.startMs -> {
+                val dur = (w.endMs - w.startMs).coerceAtLeast(1L)
+                val local = ((posMs - w.startMs).toFloat() / dur).coerceIn(0f, 1f)
+                filled += len * local
+                return (filled / total).coerceIn(0f, 1f)
+            }
+            else -> return (filled / total).coerceIn(0f, 1f)
+        }
+    }
+    return 1f
+}
+
+/**
  * 下采样模糊变换：多次 1/2 缩放（BoxBlur 近似高斯模糊）后放大回原尺寸。
  * Coil 2.6.0 的 coil-base 不含 BlurTransformation，且 Modifier.blur 的实时 RenderEffect
  * 在层矩阵动画时会在部分设备产生残影。此实现输出静态模糊位图——动画只移动位图层，零 RenderEffect。
@@ -171,8 +222,8 @@ private val LRC_WORD_TAG = Regex("<(\\d+):(\\d+)(?:[.:](\\d+))?>")
 /** 逐字 LRC 把同一句按词重复成多行时，相邻同文本行的合并窗口（毫秒）；真正的副歌重复间隔远大于此 */
 private const val LRC_DUP_MERGE_WINDOW_MS = 2000L
 
-/** 逐字歌词唱到某个字时的渐亮补间时长（毫秒）：由半透明灰极短过渡到纯白，避免瞬间硬亮 */
-private const val WORD_LIGHT_UP_MS = 160
+/** 当前演唱句整体轻微上移的距离（dp）：卡拉 OK 演唱时当前句浮起一点，切句平滑回位；真机想更明显/更弱可调此值 */
+private val LYRIC_ACTIVE_LIFT_DP = 6.dp
 
 private fun lrcTimeToMs(min: String, sec: String, frac: String): Long {
     // 小数部分位数决定单位：1 位=十分之一秒(×100)，2 位=百分之一秒(×10)，3 位及以上=毫秒(×1)
@@ -2065,7 +2116,16 @@ private fun LyricPanelContent(
                             val line = g[li]
                         val isJp = line.text.any { c -> isKana(c) }
                         val isLastInGroup = li == g.lastIndex
-                        if (gi == activeGroupIdx && line === activeJp) {
+                        val isActiveLine = gi == activeGroupIdx && line === activeJp
+                        // 当前句整体轻微上浮（graphicsLayer 合成变换，不影响 LazyColumn 布局与滚动锚点）；切句平滑回位
+                        val liftPx = with(LocalDensity.current) { LYRIC_ACTIVE_LIFT_DP.toPx() }
+                        val activeLift by animateFloatAsState(
+                            targetValue = if (isActiveLine) -liftPx else 0f,
+                            animationSpec = tween(durationMillis = 260, easing = FastOutSlowInEasing),
+                            label = "lyricActiveLift"
+                        )
+                        Box(Modifier.fillMaxWidth().graphicsLayer { translationY = activeLift }) {
+                        if (isActiveLine) {
                             // 当前句：整行亮起（白色加粗）；过长自动换行，不截断。
                             // 带逐字时间（TTML / 增强 LRC）且字词覆盖整句时，按播放进度做卡拉 OK 逐字填充：
                             // 已唱字白色，未唱字半透明灰。
@@ -2073,48 +2133,41 @@ private fun LyricPanelContent(
                                 line.words.joinToString("") { it.text }.replace(Regex("\\s"), "") ==
                                 line.text.replace(Regex("\\s"), "")
                             if (wordsCoverText) {
-                                // 每个字的颜色走极短补间：唱到该字时由半透明灰平滑渐亮到纯白，避免直接亮起的硬切感。
-                                // animateColorAsState 是 @Composable，需先在组合作用域算好颜色，再在 buildAnnotatedString 中使用。
-                                val wordColors = line.words.map { w ->
-                                    val targetColor = if (w.startMs <= pos) {
-                                        Color.White
-                                    } else {
-                                        Color.White.copy(alpha = 0.42f)
-                                    }
-                                    animateColorAsState(
-                                        targetValue = targetColor,
-                                        animationSpec = tween(
-                                            durationMillis = WORD_LIGHT_UP_MS,
-                                            easing = FastOutSlowInEasing
-                                        ),
-                                        label = "lyricWordColor"
-                                    ).value
-                                }
-                                val annotated = buildAnnotatedString {
-                                    var lastChar: Char? = null
-                                    line.words.forEachIndexed { i, w ->
-                                        val raw = w.text
-                                        // 幂等补空格：词文本已自带前导空格则不重复；否则按相邻词边界补，修复英文逐字连成一坨（中文不补）
-                                        if (raw.isNotEmpty()) {
-                                            val first = raw.first()
-                                            val prev = lastChar
-                                            if (!first.isWhitespace() && prev != null && needsLyricWordSpace(prev, first)) {
-                                                append(' ')
-                                            }
-                                            withStyle(SpanStyle(color = wordColors[i])) {
-                                                append(raw)
-                                            }
-                                            lastChar = raw.last()
-                                        }
-                                    }
-                                }
-                                Text(
-                                    annotated,
-                                    fontSize = 20.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    maxLines = Int.MAX_VALUE,
-                                    modifier = Modifier.fillMaxWidth()
+                                // 卡拉 OK 连续扫色：底层整句灰字，上层白字按演唱进度从左裁剪，
+                                // 边界随逐字时间在当前字内插值移动；animateFloat 把 500ms 的进度刷新补间成平滑扫过。
+                                val displayText = remember(line) { lyricDisplayText(line) }
+                                val rawFill = lyricWordFillFraction(line, pos)
+                                val smoothFill by animateFloatAsState(
+                                    targetValue = rawFill,
+                                    animationSpec = tween(durationMillis = 480, easing = LinearEasing),
+                                    label = "lyricKaraokeFill"
                                 )
+                                Box(Modifier.fillMaxWidth()) {
+                                    // 底层：未唱部分（半透明灰）
+                                    Text(
+                                        displayText,
+                                        color = Color.White.copy(alpha = 0.42f),
+                                        fontSize = 20.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = Int.MAX_VALUE,
+                                        modifier = Modifier.fillMaxWidth()
+                                    )
+                                    // 上层：已唱部分（纯白），按进度从左裁剪，与底层完全重叠
+                                    Text(
+                                        displayText,
+                                        color = Color.White,
+                                        fontSize = 20.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = Int.MAX_VALUE,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .drawWithContent {
+                                                clipRect(right = size.width * smoothFill) {
+                                                    this@drawWithContent.drawContent()
+                                                }
+                                            }
+                                    )
+                                }
                             } else {
                                 Text(
                                     line.text,
@@ -2134,6 +2187,7 @@ private fun LyricPanelContent(
                                 modifier = Modifier.fillMaxWidth()
                             )
                         }
+                        } // 闭合当前句轻微上移 Box
                         // 间距：日文行后小间距（翻译紧跟），组末行正常间距（组与组分开）
                         Spacer(Modifier.height(if (!isLastInGroup && isJp) 6.dp else 27.dp))
                         }
