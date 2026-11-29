@@ -13,17 +13,23 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * 歌词上屏时序诊断日志（v1.5.48）。
+ * 歌词上屏时序诊断日志（v1.5.48 引入，v1.5.49 起默认关闭）。
  *
  * 实时追加写到 Download/NASMusic/nas-music-lyrics-<启动时间>.log（Android 10+ 走 MediaStore，
  * 无需存储权限；低版本写公共 Download，失败退回应用专属目录）。只记录歌词加载/上屏时序、
  * 来源、耗时与异常，不写任何 token / 凭据。用户复现“先转圈、内嵌没先上屏”后，把最新一个
  * 日志文件回传即可定位是哪一步挡住了内嵌歌词上屏。
+ *
+ * 平时保持 [ENABLED] = false（init/d 直接返回，不建文件、不写 logcat）；需要再次排查歌词
+ * 上屏顺序时，把 [ENABLED] 改为 true 重新编译安装即可，无需改动各调用点。
  */
 object LyricsDebugLog {
     private const val TAG = "LyricsDebug"
     private const val DIR = "NASMusic"
     private const val PREFIX = "nas-music-lyrics-"
+
+    /** 诊断日志总开关：false=完全关闭（默认，v1.5.49）；true=实时写 Download/NASMusic。 */
+    private const val ENABLED = false
 
     @Volatile private var appContext: Context? = null
     @Volatile private var uri: Uri? = null
@@ -34,6 +40,7 @@ object LyricsDebugLog {
     private val bootAt = System.currentTimeMillis()
 
     fun init(ctx: Context) {
+        if (!ENABLED) return
         if (started) return
         synchronized(lock) {
             if (started) return
@@ -102,6 +109,7 @@ object LyricsDebugLog {
     }
 
     fun d(tag: String, msg: String) {
+        if (!ENABLED) return
         val line = "${wall.format(Date())} +${System.currentTimeMillis() - bootAt}ms [$tag] $msg"
         Log.i(TAG, line)
         val ctx = appContext ?: return

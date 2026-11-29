@@ -1961,9 +1961,9 @@ private fun LyricPanelContent(
     // 当前组的高亮行：优先含假名的日文行；纯中文/纯英文歌词组取第一行
     val activeJp = activeGroup.firstOrNull { l -> l.text.any { c -> isKana(c) } } ?: activeGroup.firstOrNull()
 
-    // 歌词列表用 LazyColumn 自动跟随。居中模型（经典组合）：上下 contentPadding=歌词视口半高，
-    // animateScrollToItem(index)（scrollOffset=0）把目标组锚定在 top padding 内边缘，即视口正中；
-    // 不再额外传组高/2 偏移（正值会把句子继续上移，v1.5.43 真机因此偏上）。
+    // 歌词列表用 LazyColumn 自动跟随。锚点模型：top/bottom contentPadding 之和=歌词视口高度，
+    // animateScrollToItem(index)（scrollOffset=0）把目标组锚定在 top padding 内边缘；v1.5.49 起
+    // top 比半高少 lyricAnchorUpDp、bottom 多同样数值，当前句锚点落在视口正中上方约两行，不再居中。
     val lyricListState = rememberLazyListState()
     // 切歌/换来源（lrcLines 引用变化）时先瞬时定位到目标组，避免跨歌长距离平滑滚动
     var lastLyricLinesRef by remember { mutableStateOf<Any?>(null) }
@@ -1972,12 +1972,20 @@ private fun LyricPanelContent(
 
     // 底部来源 chip 悬浮条预留高度：LazyColumn 底部内缩该高度，歌词视口不进入 chip 条带，从布局上杜绝穿字重叠（v1.5.44）
     val chipReserveDp = 36.dp
+    // v1.5.49：当前高亮句锚点从视口正中向上提“两行歌词”的距离（用户反馈不要放在正中间）。
+    // 单行歌词步进 ≈ 20sp 正文行盒(~26dp) + 组末 27dp 间距 ≈ 53dp，两行约 106dp；真机若想再高/低可微调此值。
+    val lyricAnchorUpDp = 106.dp
     // clipToBounds：歌词自动换行后内容可能高于面板，超出部分裁掉，避免压到下方进度条/控制键
     BoxWithConstraints(Modifier.fillMaxSize().clipToBounds(), contentAlignment = Alignment.TopStart) {
-        // 上下各留歌词视口高度一半的内边距（扣除底部 chip 预留条），给首/末组留出滚动到视口中部的余量
-        val halfPadDp = with(LocalDensity.current) {
-            ((maxHeight.toPx() - chipReserveDp.toPx()).coerceAtLeast(0f) * 0.5f).toDp()
+        // 歌词视口高度（扣除底部 chip 预留条）。原上下各半高把当前组锚在正中；v1.5.49 改为
+        // top 减 lyricAnchorUpDp、bottom 加同样数值（top+bottom 守恒），锚点整体上移两行，
+        // 首/末组仍有足够留白可滚到该锚点。
+        val viewportH = with(LocalDensity.current) {
+            (maxHeight.toPx() - chipReserveDp.toPx()).coerceAtLeast(0f).toDp()
         }
+        val halfPadDp = viewportH * 0.5f
+        val topPadDp = (halfPadDp - lyricAnchorUpDp).coerceAtLeast(0.dp)
+        val bottomPadDp = halfPadDp + lyricAnchorUpDp
         // 单一跟随 effect：歌词列表变化（切歌/换源）瞬时居中；同歌跨句时若手指正按在列表上则不打断，
         // 否则平滑把当前组滚到视口正中。key 不含 userTouching：松手本身不触发回中（保留手动浏览），只在下一句判定。
         LaunchedEffect(lrcLines, activeGroupIdx, lyricGroups.size) {
@@ -1987,7 +1995,7 @@ private fun LyricPanelContent(
             if (linesChanged) lastLyricLinesRef = lrcLines
             // 同歌跨句且手指在屏（按住/拖动）：跳过，不打断用户浏览
             if (!linesChanged && userTouching) return@LaunchedEffect
-            // scrollOffset=0：目标组顶部锚定在 top contentPadding 内边缘（=歌词视口正中）。
+            // scrollOffset=0：目标组顶部锚定在 top contentPadding 内边缘（v1.5.49 起为正中上方两行）。
             // 切歌/换源瞬时定位；同歌跨句平滑滚动。
             if (linesChanged) {
                 lyricListState.scrollToItem(target)
@@ -2049,7 +2057,7 @@ private fun LyricPanelContent(
                             }
                         }
                     },
-                contentPadding = PaddingValues(start = 24.dp, end = 24.dp, top = halfPadDp, bottom = halfPadDp)
+                contentPadding = PaddingValues(start = 24.dp, end = 24.dp, top = topPadDp, bottom = bottomPadDp)
             ) {
                 itemsIndexed(lyricGroups, key = { gi, _ -> gi }) { gi, g ->
                     Column(Modifier.fillMaxWidth()) {
