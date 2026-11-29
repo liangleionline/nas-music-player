@@ -4,7 +4,6 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
@@ -1820,39 +1819,40 @@ private fun LyricPanelContent(
     // 当前组的高亮行：优先含假名的日文行；纯中文/纯英文歌词组取第一行
     val activeJp = activeGroup.firstOrNull { l -> l.text.any { c -> isKana(c) } } ?: activeGroup.firstOrNull()
 
-    // 歌词列表用 LazyColumn 自动跟随。居中采用"实测当前组位置 + animateScrollBy 像素差"，
-    // 不依赖 animateScrollToItem 的 scrollOffset 与 contentPadding 叠加语义（v1.5.41 曾因此贴顶/跨句瞬移）。
+    // 歌词列表用 LazyColumn 自动跟随。居中模型（主流歌词实现）：上下 contentPadding=半屏高，
+    // animateScrollToItem(index, 组高/2) 让当前组中心对齐视口中心；scrollOffset 是在 padding 对齐基础上的
+    // 额外上移量（正值继续上移），不能当成目标中心像素（v1.5.41 曾双重叠加导致贴顶，v1.5.42 的像素差在带 padding 时错位跑底）。
     val lyricListState = rememberLazyListState()
     // 切歌/换来源（lrcLines 引用变化）时先瞬时定位到目标组，避免跨歌长距离平滑滚动
     var lastLyricLinesRef by remember { mutableStateOf<Any?>(null) }
+    // 用户手指是否正按在歌词列表上：按住/拖动期间跨句不打断手动浏览；抬起后下一句再自动回中。
+    var userTouching by remember { mutableStateOf(false) }
 
     // clipToBounds：歌词自动换行后内容可能高于面板，超出部分裁掉，避免压到下方进度条/控制键
     BoxWithConstraints(Modifier.fillMaxSize().clipToBounds(), contentAlignment = Alignment.TopStart) {
         // 上下各留视口高度一半的内边距，给首/末组留出滚动到视口中部的余量
         val halfPadDp = with(LocalDensity.current) { (maxHeight.toPx() * 0.5f).toDp() }
-        // 单一跟随 effect：歌词列表变化先瞬时定位，当前组变化再平滑精确居中；active=-1（前奏）锚定第一组。
+        // 单一跟随 effect：歌词列表变化（切歌/换源）瞬时居中；同歌跨句时若手指正按在列表上则不打断，
+        // 否则平滑把当前组滚到视口正中。key 不含 userTouching：松手本身不触发回中（保留手动浏览），只在下一句判定。
         LaunchedEffect(lrcLines, activeGroupIdx, lyricGroups.size) {
             if (lyricGroups.isEmpty()) return@LaunchedEffect
             val target = activeGroupIdx.coerceAtLeast(0)
             val linesChanged = lrcLines !== lastLyricLinesRef
-            if (linesChanged) {
-                lastLyricLinesRef = lrcLines
-                lyricListState.scrollToItem(target)
-            }
-            // 目标组尚未布局（切歌/换源首帧）时先瞬时滚入视口，再取实测位置
+            if (linesChanged) lastLyricLinesRef = lrcLines
+            // 同歌跨句且手指在屏（按住/拖动）：跳过，不打断用户浏览
+            if (!linesChanged && userTouching) return@LaunchedEffect
+            // 目标组尚未布局（切歌/换源首帧）时先瞬时滚入视口，再取实测组高
             var info = lyricListState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == target }
             if (info == null) {
                 lyricListState.scrollToItem(target)
                 info = lyricListState.layoutInfo.visibleItemsInfo.firstOrNull { it.index == target }
             }
-            if (info != null) {
-                val viewportCenter = (lyricListState.layoutInfo.viewportEndOffset -
-                    lyricListState.layoutInfo.viewportStartOffset) / 2
-                val itemCenter = info.offset + info.size / 2
-                val delta = itemCenter - viewportCenter
-                if (kotlin.math.abs(delta) > 1) {
-                    lyricListState.animateScrollBy(delta.toFloat())
-                }
+            // scrollOffset=组高/2：在 top padding（半屏）对齐基础上再上移半个组高，使组中心落在视口中心
+            val halfOffset = info?.size?.div(2) ?: 0
+            if (linesChanged) {
+                lyricListState.scrollToItem(target, halfOffset)
+            } else {
+                lyricListState.animateScrollToItem(target, halfOffset)
             }
         }
         if (lrcLines.isEmpty()) {
@@ -1865,7 +1865,29 @@ private fun LyricPanelContent(
         } else {
             LazyColumn(
                 state = lyricListState,
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier
+                    .fillMaxSize()
+                    // 只观察触摸、不消费事件，不影响 LazyColumn 自身上下滑动；
+                    // 手指按下/拖动期间 userTouching=true，全部手指抬起后复位（多点触控也覆盖）。
+                    .pointerInput(Unit) {
+                        // 与 SuppressClick 同款纯观察循环：不 consume，避免打断 LazyColumn 自身上下滚动
+                        awaitPointerEventScope {
+                            var pressed = false
+                            while (true) {
+                                val event = awaitPointerEvent(
+                                    androidx.compose.ui.input.pointer.PointerEventPass.Initial
+                                )
+                                val anyPressed = event.changes.any { it.pressed }
+                                if (anyPressed && !pressed) {
+                                    pressed = true
+                                    userTouching = true
+                                } else if (!anyPressed && pressed) {
+                                    pressed = false
+                                    userTouching = false
+                                }
+                            }
+                        }
+                    },
                 contentPadding = PaddingValues(start = 24.dp, end = 24.dp, top = halfPadDp, bottom = halfPadDp)
             ) {
                 itemsIndexed(lyricGroups, key = { gi, _ -> gi }) { gi, g ->
