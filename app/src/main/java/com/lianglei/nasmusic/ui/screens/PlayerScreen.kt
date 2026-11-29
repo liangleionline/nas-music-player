@@ -167,11 +167,14 @@ private fun lyricDisplayText(line: LrcLine): String {
 private fun lyricWordFillFraction(line: LrcLine, posMs: Long): Float {
     val words = line.words
     if (words.isEmpty()) return 0f
-    var total = 0f
+    // 分母必须是整句所有词的长度之和。若在循环中途用“已遍历词长度”当分母，唱到句中时
+    // 进度会被系统性放大（刚开口就扫过半句），且每进入下一个词分母跳变、fill 从接近 1 跳降，
+    // 被外层补间做成白色往回扫。
+    val total = words.sumOf { it.text.length.coerceAtLeast(1) }.toFloat()
+    if (total <= 0f) return 0f
     var filled = 0f
     for (w in words) {
-        val len = w.text.length.coerceAtLeast(1)
-        total += len
+        val len = w.text.length.coerceAtLeast(1).toFloat()
         when {
             posMs >= w.endMs -> filled += len
             posMs >= w.startMs -> {
@@ -2137,11 +2140,21 @@ private fun LyricPanelContent(
                                 // 边界随逐字时间在当前字内插值移动；animateFloat 把 500ms 的进度刷新补间成平滑扫过。
                                 val displayText = remember(line) { lyricDisplayText(line) }
                                 val rawFill = lyricWordFillFraction(line, pos)
-                                val smoothFill by animateFloatAsState(
-                                    targetValue = rawFill,
-                                    animationSpec = tween(durationMillis = 480, easing = LinearEasing),
-                                    label = "lyricKaraokeFill"
-                                )
+                                // 扫色只随演唱向前推进：正向用 480ms 线性补间抹平 500ms 进度刷新；
+                                // 若进度因拖动 / 播放器位置抖动回退，立即跟随（snap），不做向左回扫动画。
+                                // remember(line) 让切歌 / 换源 / 切句后动画状态按行重建，避免复用旧句满值反向补间。
+                                val fillAnim = remember(line) { Animatable(rawFill.coerceIn(0f, 1f)) }
+                                LaunchedEffect(line, rawFill) {
+                                    if (rawFill >= fillAnim.value) {
+                                        fillAnim.animateTo(
+                                            rawFill,
+                                            tween(durationMillis = 480, easing = LinearEasing)
+                                        )
+                                    } else {
+                                        fillAnim.snapTo(rawFill)
+                                    }
+                                }
+                                val smoothFill = fillAnim.value
                                 Box(Modifier.fillMaxWidth()) {
                                     // 底层：未唱部分（半透明灰）
                                     Text(
