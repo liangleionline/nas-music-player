@@ -71,6 +71,7 @@ import coil.request.ImageRequest
 import com.lianglei.nasmusic.data.Song
 import com.lianglei.nasmusic.data.LyricMatchPrefs
 import com.lianglei.nasmusic.data.LyricSourcePrefs
+import com.lianglei.nasmusic.data.LyricOffsetPrefs
 import com.lianglei.nasmusic.lyrics.OnlineLyricsMatcher
 import com.lianglei.nasmusic.lyrics.OnlineMatch
 import coil.transform.Transformation
@@ -2007,6 +2008,10 @@ private fun LyricPanelContent(
     onRefreshOnline: (suspend () -> Unit)?,
 ) {
     val pos by PlayerManager.positionMs.collectAsStateWithLifecycle()
+    // 歌词整体时间校准（v1.5.55）：正=歌词提前，负=延后；作用于当前句判定与逐字扫色
+    val lyricOffsetMs by LyricOffsetPrefs.offsetMs.collectAsStateWithLifecycle()
+    val ctx = LocalContext.current
+    val effectivePos = (pos + lyricOffsetMs).coerceAtLeast(0L)
     // 来源选择弹窗开关（点击左下角来源 chip 打开）
     var showSourceDialog by remember { mutableStateOf(false) }
     // 按时间戳分组（同 time 的 日文行+翻译行 为一组），供歌词面板分行渲染
@@ -2014,7 +2019,7 @@ private fun LyricPanelContent(
         lrcLines.groupBy { it.time }.entries.sortedBy { it.key }.map { it.value }
     }
     var activeGroupIdx = -1
-    lyricGroups.forEachIndexed { i, g -> if (g.first().time <= pos) activeGroupIdx = i }
+    lyricGroups.forEachIndexed { i, g -> if (g.first().time <= effectivePos) activeGroupIdx = i }
     val activeGroup = lyricGroups.getOrNull(activeGroupIdx) ?: emptyList()
     // 当前组的高亮行：优先含假名的日文行；纯中文/纯英文歌词组取第一行
     val activeJp = activeGroup.firstOrNull { l -> l.text.any { c -> isKana(c) } } ?: activeGroup.firstOrNull()
@@ -2143,7 +2148,7 @@ private fun LyricPanelContent(
                                 // 卡拉 OK 连续扫色：底层整句灰字，上层白字按演唱进度从左裁剪，
                                 // 边界随逐字时间在当前字内插值移动；animateFloat 把 500ms 的进度刷新补间成平滑扫过。
                                 val displayText = remember(line) { lyricDisplayText(line) }
-                                val rawFill = lyricWordFillFraction(line, pos)
+                                val rawFill = lyricWordFillFraction(line, effectivePos)
                                 // 扫色只随演唱向前推进：位置已由 PlayerManager 按 100ms 高频刷新，
                                 // 正向用 150ms 短补间抹平采样阶梯；若进度因拖动 / 抖动回退则立即跟随（snap），不做向左回扫。
                                 // remember(line) 让切歌 / 换源 / 切句后动画状态按行重建，避免复用旧句满值反向补间。
@@ -2323,6 +2328,65 @@ private fun LyricPanelContent(
                                     )
                                 }
                             }
+                        }
+                        // 歌词同步校准（v1.5.55）：整体提前/延后，全局持久化，默认 0
+                        Spacer(Modifier.height(10.dp))
+                        Box(
+                            Modifier.fillMaxWidth().height(1.dp)
+                                .background(Color.White.copy(alpha = 0.12f))
+                        )
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            "歌词同步校准",
+                            color = Color.White,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            "歌词比声音晚就向右调「提前」，比声音早就向左调「延后」；校准值全局保存。",
+                            color = Color.White.copy(alpha = 0.55f),
+                            fontSize = 12.sp,
+                            modifier = Modifier.padding(top = 3.dp)
+                        )
+                        val offsetText = when {
+                            lyricOffsetMs > 0L -> "提前 +${lyricOffsetMs / 1000.0}s"
+                            lyricOffsetMs < 0L -> "延后 ${lyricOffsetMs / 1000.0}s"
+                            else -> "已对齐 0.0s"
+                        }
+                        Text(
+                            offsetText,
+                            color = Color(0xFF4CAF50),
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.Medium,
+                            modifier = Modifier.padding(top = 6.dp)
+                        )
+                        Slider(
+                            value = lyricOffsetMs.toFloat(),
+                            onValueChange = { v ->
+                                val snapped = (v / LyricOffsetPrefs.STEP_MS.toFloat()).roundToLong() *
+                                    LyricOffsetPrefs.STEP_MS
+                                LyricOffsetPrefs.setOffsetMs(ctx, snapped)
+                            },
+                            valueRange = LyricOffsetPrefs.MIN_MS.toFloat()..LyricOffsetPrefs.MAX_MS.toFloat(),
+                            steps = 59,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Row(
+                            Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            TextButton(onClick = {
+                                LyricOffsetPrefs.setOffsetMs(ctx, lyricOffsetMs - LyricOffsetPrefs.STEP_MS)
+                            }) { Text("延后 0.1s", fontSize = 12.sp) }
+                            Spacer(Modifier.weight(1f))
+                            TextButton(
+                                enabled = lyricOffsetMs != 0L,
+                                onClick = { LyricOffsetPrefs.setOffsetMs(ctx, 0L) }
+                            ) { Text("重置", fontSize = 12.sp) }
+                            Spacer(Modifier.weight(1f))
+                            TextButton(onClick = {
+                                LyricOffsetPrefs.setOffsetMs(ctx, lyricOffsetMs + LyricOffsetPrefs.STEP_MS)
+                            }) { Text("提前 0.1s", fontSize = 12.sp) }
                         }
                         if (onlineLoading) {
                             Row(Modifier.padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
