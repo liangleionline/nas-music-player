@@ -2144,15 +2144,15 @@ private fun LyricPanelContent(
                                 // 边界随逐字时间在当前字内插值移动；animateFloat 把 500ms 的进度刷新补间成平滑扫过。
                                 val displayText = remember(line) { lyricDisplayText(line) }
                                 val rawFill = lyricWordFillFraction(line, pos)
-                                // 扫色只随演唱向前推进：正向用 480ms 线性补间抹平 500ms 进度刷新；
-                                // 若进度因拖动 / 播放器位置抖动回退，立即跟随（snap），不做向左回扫动画。
+                                // 扫色只随演唱向前推进：位置已由 PlayerManager 按 100ms 高频刷新，
+                                // 正向用 150ms 短补间抹平采样阶梯；若进度因拖动 / 抖动回退则立即跟随（snap），不做向左回扫。
                                 // remember(line) 让切歌 / 换源 / 切句后动画状态按行重建，避免复用旧句满值反向补间。
                                 val fillAnim = remember(line) { Animatable(rawFill.coerceIn(0f, 1f)) }
                                 LaunchedEffect(line, rawFill) {
                                     if (rawFill >= fillAnim.value) {
                                         fillAnim.animateTo(
                                             rawFill,
-                                            tween(durationMillis = 480, easing = LinearEasing)
+                                            tween(durationMillis = 150, easing = LinearEasing)
                                         )
                                     } else {
                                         fillAnim.snapTo(rawFill)

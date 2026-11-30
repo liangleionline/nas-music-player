@@ -71,6 +71,9 @@ object PlayerManager {
     private const val MAX_RETRIES = 5
     private var retryCount = 0
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    // 播放位置高频刷新协程标志：与 UI 的 500ms tick() 解耦，歌词/进度条按 100ms 拿到实时位置
+    private var positionTickerStarted = false
+    private const val POSITION_TICK_MS = 100L
     private val _retryPrompt = MutableStateFlow(false)
     /** true = 自动重试 5 次已耗尽，等待用户在弹窗里选择"继续重试"或"切回本地" */
     val retryPrompt: StateFlow<Boolean> = _retryPrompt.asStateFlow()
@@ -93,6 +96,27 @@ object PlayerManager {
         // v1.5.8：controller 就绪是所有恢复动作的前提。冷启动时曲库（缓存）往往比服务连接先到，
         // 旧的恢复逻辑在 controller 为 null 时直接 return 且永不重试 → mini player 一直"未在播放"。
         if (!restoredOnce) restoreState(com.lianglei.nasmusic.data.SourceManager.songs.value)
+        startPositionTicker()
+    }
+
+    /**
+     * 播放位置高频刷新（100ms）：UI 的 tick() 每 500ms 才写一次 positionMs，
+     * 歌词高亮/扫色与进度条会有最多半秒的阶梯滞后。这里在播放中以 100ms 粒度直接读
+     * MediaController.currentPosition 写入同一 StateFlow；tick() 仍负责播放状态校正、
+     * 统计计数与 30s 持久化，两者互不影响。controller 为空时跳过，换绑后自动用新实例。
+     */
+    private fun startPositionTicker() {
+        if (positionTickerStarted) return
+        positionTickerStarted = true
+        scope.launch {
+            while (true) {
+                delay(POSITION_TICK_MS)
+                val c = controller ?: continue
+                if (c.isPlaying) {
+                    _positionMs.value = c.currentPosition
+                }
+            }
+        }
     }
 
     /**
