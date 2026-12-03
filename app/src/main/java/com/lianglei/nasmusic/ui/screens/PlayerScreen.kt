@@ -72,6 +72,7 @@ import com.lianglei.nasmusic.data.Song
 import com.lianglei.nasmusic.data.LyricMatchPrefs
 import com.lianglei.nasmusic.data.LyricSourcePrefs
 import com.lianglei.nasmusic.data.LyricOffsetPrefs
+import com.lianglei.nasmusic.data.SourceManager
 import com.lianglei.nasmusic.lyrics.OnlineLyricsMatcher
 import com.lianglei.nasmusic.lyrics.OnlineMatch
 import coil.transform.Transformation
@@ -376,6 +377,11 @@ fun PlayerScreen(onOpenQueue: () -> Unit = {}, backgroundRunning: Boolean = true
     val queue by PlayerManager.queue.collectAsStateWithLifecycle()
     val idx by PlayerManager.currentIndex.collectAsStateWithLifecycle()
     val bound by PlayerManager.bound.collectAsStateWithLifecycle()
+    // v1.5.56：恢复终结状态 / 放弃原因 / 曲库加载中与曲库大小，用于区分“恢复中”和明确空态。
+    val recoveryDone by PlayerManager.recoveryDone.collectAsStateWithLifecycle()
+    val recoveryNote by PlayerManager.recoveryNote.collectAsStateWithLifecycle()
+    val libLoading by SourceManager.loading.collectAsStateWithLifecycle()
+    val libSongs by SourceManager.songs.collectAsStateWithLifecycle()
     // 注意：pos/dur/playing 不在顶层收集！pos/dur 每 500ms 更新、playing 在播放开始瞬间变化，
     // 顶层 collect 会导致整屏重组（弱设备上滑入/运行都会掉帧）。
     // pos/dur 下沉到 PlayerProgressRow（进度条）与 LyricPanelContent（歌词面板），
@@ -1009,12 +1015,19 @@ fun PlayerScreen(onOpenQueue: () -> Unit = {}, backgroundRunning: Boolean = true
         // v1.5.26：数据还没到位时给一句明确提示。旧实现 queue 为空时整页只剩背景和几个
         // 空白控件（看起来像白屏），用户不知道是在恢复还是卡死。
         if (song == null) {
+            val emptyMessage = when {
+                !bound -> "正在连接播放服务…"
+                libLoading -> "正在加载歌曲…"
+                !recoveryDone && libSongs.isEmpty() -> "当前音源暂无歌曲，从歌曲列表选一首播放"
+                !recoveryDone -> "正在恢复上次播放…"
+                else -> recoveryNote.ifBlank { "暂无恢复的歌曲，从歌曲列表选一首播放" }
+            }
             Column(
                 Modifier.align(Alignment.Center),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Text(
-                    if (!bound) "正在连接播放服务…" else "正在恢复上次播放…",
+                    emptyMessage,
                     color = Color.White.copy(alpha = 0.75f),
                     fontSize = 14.sp
                 )

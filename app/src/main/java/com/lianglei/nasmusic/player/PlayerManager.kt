@@ -2,6 +2,7 @@ package com.lianglei.nasmusic.player
 
 import android.content.ComponentName
 import android.content.Context
+import android.util.Log
 import androidx.core.content.ContextCompat
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
@@ -45,6 +46,14 @@ object PlayerManager {
     /** 是否已连上播放服务（v1.5.26：播放页在数据未就绪时按此显示"连接中/恢复中"） */
     private val _bound = MutableStateFlow(false)
     val bound: StateFlow<Boolean> = _bound.asStateFlow()
+
+    /** 恢复是否已终结（成功 / 明确放弃 / 曲库空），供 UI 区分“恢复中”和“空态”，不再永久挂“正在恢复”。 */
+    private val _recoveryDone = MutableStateFlow(false)
+    val recoveryDone: StateFlow<Boolean> = _recoveryDone.asStateFlow()
+
+    /** 恢复放弃原因（空=正常或恢复中），UI 空态直接显示。 */
+    private val _recoveryNote = MutableStateFlow("")
+    val recoveryNote: StateFlow<String> = _recoveryNote.asStateFlow()
 
     private val _buffering = MutableStateFlow(false)
     val buffering: StateFlow<Boolean> = _buffering.asStateFlow()
@@ -427,7 +436,9 @@ object PlayerManager {
         // 这里在每次曲库变化时补一次，直到恢复完成，避免"曲库空着那一次尝试失败就永远不恢复"。
         scope.launch {
             com.lianglei.nasmusic.data.SourceManager.songs.collect { list ->
-                if (!restoredOnce && list.isNotEmpty()) restoreState(list)
+                // v1.5.56：空列表也放行。曲库刷新完成仍为空时，restoreState 据 loading 终结为
+                // “暂无歌曲”空态；旧实现只在非空时触发，songs 一直空就永不恢复、UI 永久挂“正在恢复”。
+                if (!restoredOnce) restoreState(list)
             }
         }
         // v1.5.50：启动“下一首”音频 + 歌词后台预加载（仅播放中；音频仅 WiFi/有线）
@@ -460,27 +471,50 @@ object PlayerManager {
         }
     }
 
+    /** 恢复已终结（成功 / 明确放弃 / 曲库空）：落原因到 UI 空态，避免永久显示“正在恢复”。 */
+    private fun finishRecovery(note: String) {
+        restoredOnce = true
+        _recoveryDone.value = true
+        _recoveryNote.value = note
+    }
+
     /**
      * 恢复上次播放的队列与进度（不自动播放）。
-     * 可重入：曲库未加载或 controller 未绑定时直接返回，等 [bind] 或曲库流再触发一次。
+     * 可重入：controller 未绑定或曲库还在加载时直接返回，等 [bind] 或曲库流再触发一次。
      */
     fun restoreState(songs: List<Song>) {
         if (restoredOnce) return
         // 用户已经自己点了歌，不再用旧快照覆盖
-        if (_queue.value.isNotEmpty()) { restoredOnce = true; return }
+        if (_queue.value.isNotEmpty()) {
+            finishRecovery("")
+            return
+        }
         val p = prefs ?: return
         val savedIds = p.getString("queueIds", "")?.takeIf { it.isNotBlank() } ?: run {
-            restoredOnce = true            // 没有快照（新装/清过），无需恢复
+            finishRecovery("")            // 没有快照（新装/清过），无需恢复
+            Log.i("NASRecovery", "finish: no saved snapshot")
             return
         }
         val src = p.getString("source", "") ?: ""
         // 音源不一致时不恢复，避免把 NAS 队列塞进本地模式（反之亦然）
         if (src.isNotBlank() && src != com.lianglei.nasmusic.data.SourceManager.current.value.name) {
-            restoredOnce = true
+            finishRecovery("上次播放的是另一音源的歌曲，未自动恢复")
+            Log.i("NASRecovery", "finish: source mismatch saved=$src current=${com.lianglei.nasmusic.data.SourceManager.current.value.name}")
             return
         }
         val pool = songs.ifEmpty { com.lianglei.nasmusic.data.SourceManager.songs.value }
-        if (controller == null || pool.isEmpty()) {
+        if (controller == null) {
+            Log.i("NASRecovery", "wait: controller=null")
+            return
+        }
+        if (pool.isEmpty()) {
+            // 曲库还在扫描 / 连 NAS：继续等；加载完仍为空则终结为明确空态，不再永久挂“正在恢复”。
+            if (com.lianglei.nasmusic.data.SourceManager.loading.value) {
+                Log.i("NASRecovery", "wait: pool empty, library loading")
+                return
+            }
+            finishRecovery("当前音源暂无歌曲，从歌曲列表选一首播放")
+            Log.i("NASRecovery", "finish: library empty and not loading")
             return
         }
         val ids = mutableListOf<String>()
@@ -489,15 +523,25 @@ object PlayerManager {
             for (i in 0 until arr.length()) ids.add(arr.getString(i))
         } catch (t: Throwable) {
         }
-        if (ids.isEmpty()) { restoredOnce = true; return }
+        if (ids.isEmpty()) {
+            finishRecovery("上次播放记录已损坏")
+            Log.i("NASRecovery", "finish: saved ids empty/corrupt")
+            return
+        }
         // 按 songId 从当前曲库重建队列：仍在库里的保留，已删除的歌自动跳过
         val byId = pool.associateBy { it.id.toString() }
         val restored = ids.mapNotNull { byId[it] }
-        if (restored.isEmpty()) { restoredOnce = true; return }
+        if (restored.isEmpty()) {
+            finishRecovery("上次播放的歌曲已不在当前曲库")
+            Log.i("NASRecovery", "finish: saved ids not found in library (pool=${pool.size})")
+            return
+        }
         var idx = p.getInt("index", 0)
         if (idx !in restored.indices) idx = 0
-        playQueueSilent(restored, idx, p.getLong("position", 0L).coerceAtLeast(0L))
-        restoredOnce = true
+        val pos = p.getLong("position", 0L).coerceAtLeast(0L)
+        playQueueSilent(restored, idx, pos)
+        finishRecovery("")
+        Log.i("NASRecovery", "restored: size=${restored.size} idx=$idx pos=$pos")
     }
 
     private fun playQueueSilent(songs: List<Song>, startIndex: Int, position: Long) {

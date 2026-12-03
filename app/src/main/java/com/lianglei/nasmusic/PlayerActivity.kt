@@ -20,6 +20,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.lifecycle.lifecycleScope
 import com.lianglei.nasmusic.player.PlayerManager
+import com.lianglei.nasmusic.data.SourceManager
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -112,6 +113,9 @@ class PlayerActivity : ComponentActivity() {
         super.onStart()
         // 连接若在 onCreate 那次失败/被清掉，回到本页时再补一次（幂等，已有连接直接返回）
         PlayerManager.ensureBound(this)
+        // v1.5.56：进程被回收、只恢复本页时主界面 HomeRoot 未创建，本地扫描 / NAS 刷新不会跑，
+        // 曲库一直空、恢复永远等不到；这里按当前音源幂等补一次加载。
+        lifecycleScope.launch { runCatching { SourceManager.ensureLoaded(this@PlayerActivity) } }
         ticker = lifecycleScope.launch {
             while (true) { delay(500); PlayerManager.tick() }
         }

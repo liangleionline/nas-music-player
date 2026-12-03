@@ -222,6 +222,15 @@ object SourceManager {
         save()
     }
 
+    /** 确保当前音源曲库已加载（suspend，幂等）。供独立启动的 PlayerActivity 在主界面未创建时也能触发扫描/刷新。 */
+    suspend fun ensureLoaded(ctx: Context) {
+        appContext = ctx.applicationContext
+        when (_current.value) {
+            MusicSource.LOCAL -> refreshLocal(ctx)
+            MusicSource.FEINIU -> refreshFeiniu()
+        }
+    }
+
     suspend fun refreshLocal(ctx: Context) {
         if (_current.value == MusicSource.LOCAL && localCache.isNotEmpty()) {
             _songs.value = localCache
