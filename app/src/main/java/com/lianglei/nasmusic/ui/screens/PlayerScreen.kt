@@ -5,6 +5,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
@@ -41,7 +42,9 @@ import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -56,6 +59,8 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlin.math.roundToInt
@@ -85,6 +90,7 @@ import android.os.SystemClock
 import android.widget.Toast
 import com.lianglei.nasmusic.player.PlayMode
 import com.lianglei.nasmusic.player.PlayerManager
+import com.lianglei.nasmusic.ui.isWideLayout
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.async
@@ -233,6 +239,9 @@ private const val LRC_DUP_MERGE_WINDOW_MS = 2000L
 
 /** 当前演唱句整体轻微上移的距离（dp）：卡拉 OK 演唱时当前句浮起一点，切句平滑回位；真机想更明显/更弱可调此值 */
 private val LYRIC_ACTIVE_LIFT_DP = 6.dp
+
+/** v1.5.58：平板横屏播放页右侧控制区静置多久自动隐藏（点左侧封面重新唤出） */
+private const val WIDE_AUTO_HIDE_MS = 5000L
 
 private fun lrcTimeToMs(min: String, sec: String, frac: String): Long {
     // 小数部分位数决定单位：1 位=十分之一秒(×100)，2 位=百分之一秒(×10)，3 位及以上=毫秒(×1)
@@ -798,6 +807,8 @@ fun PlayerScreen(onOpenQueue: () -> Unit = {}, backgroundRunning: Boolean = true
 
     // 根容器拦截已上移到 HomeRoot 浮层（条件拦截：显示时拦截、隐藏时不拦截），
     // 内部 Slider/IconButton 等子节点不受影响，正常响应。
+    // v1.5.58：平板横屏改双栏播放页（左封面 + 右歌词/控制，右侧可自动隐藏）；手机与平板竖屏不变。
+    val isWide = isWideLayout()
     Box(
         Modifier.fillMaxSize().background(animatedBase)
     ) {
@@ -806,6 +817,36 @@ fun PlayerScreen(onOpenQueue: () -> Unit = {}, backgroundRunning: Boolean = true
         // 且全屏绘制层从 4 层压到 1 层（消除 overdraw）→ TV 盒子弱 GPU 也不掉帧。
         // running=false（播放页隐藏）时帧循环暂停，零消耗。
         SmokeBackdrop(palette = smokePalette, running = backgroundRunning, centerFill = animatedBase)
+        if (isWide) {
+            // 平板横屏：左封面 + 右歌词/控制（右侧静置自动隐藏，点封面唤出）
+            PlayerWideContent(
+                song = song,
+                coverModel = coverModel,
+                lrcLines = lrcLines,
+                lyricSource = lyricSource,
+                candidates = candidates,
+                selectedKey = selectedSourceKey,
+                onlineLoading = onlineLoading,
+                lyricsLoading = lyricsLoading,
+                onSelectSource = onSelectSource,
+                onRefreshOnline = refreshOnlineSources,
+                playMode = playMode,
+                sleepUntil = sleepUntil,
+                remainingSec = remainingSec,
+                onSleepClick = {
+                    if (sleepUntil > 0L) { sleepUntil = 0L; remainingSec = 0 }
+                    else { sleepH = 0; sleepM = 0; showSleepDialog = true }
+                },
+                onEqualizer = { openSystemEqualizer() },
+                onOpenQueue = onOpenQueue,
+                onMore = { showTrackInfo = true },
+                holdOpen = showTrackInfo || showSleepDialog,
+                onClose = {
+                    (ctx.findActivity() as? androidx.activity.ComponentActivity)
+                        ?.onBackPressedDispatcher?.onBackPressed()
+                },
+            )
+        } else {
         Column(Modifier.fillMaxSize().systemBarsPadding().padding(start = 24.dp, end = 24.dp, top = 8.dp)) {
             // 顶部信息栏：标题（静态单行省略，避免跑马灯裁剪错乱）+ 歌手 + 投屏图标
             // heightIn(min)：标题/歌手换歌时若某行渲染高度微变，也不会把下方封面与控制条整体带偏
@@ -960,57 +1001,22 @@ fun PlayerScreen(onOpenQueue: () -> Unit = {}, backgroundRunning: Boolean = true
             PlayerControlsRow()
             Spacer(Modifier.height(12.dp))
 
-            // Bottom action row - 5 items evenly weighted so center aligns with play button（对齐 Salt：图标 32dp，细线 Outlined 风格）
-            // 固定 48dp：定时关闭开启后按钮内会多出一行倒计时文字，不固定高度就会把上面的封面/进度条顶上去
-            Row(Modifier.fillMaxWidth().height(48.dp), verticalAlignment = Alignment.CenterVertically) {
-                // 1) 播放模式：顺序播放(灰Repeat) → 列表循环(Repeat) → 单曲循环(RepeatOne) → 随机(Shuffle)
-                val modeIcon = when (playMode) {
-                    PlayMode.SEQUENTIAL -> Icons.Outlined.Repeat
-                    PlayMode.REPEAT_ALL -> Icons.Outlined.Repeat
-                    PlayMode.REPEAT_ONE -> Icons.Outlined.RepeatOne
-                    PlayMode.SHUFFLE -> Icons.Outlined.Shuffle
-                }
-                val modeTint = if (playMode == PlayMode.SEQUENTIAL) Color.White.copy(alpha = 0.35f) else Color.White
-                IconButton(onClick = { PlayerManager.cyclePlayMode() }, modifier = Modifier.weight(1f)) {
-                    Icon(modeIcon, null, tint = modeTint, modifier = Modifier.size(32.dp))
-                }
-                // 2) 定时关闭：点击弹出时间选择器；已定时时再次点击取消
-                IconButton(
-                    onClick = {
-                        if (sleepUntil > 0L) { sleepUntil = 0L; remainingSec = 0 }
-                        else { sleepH = 0; sleepM = 0; showSleepDialog = true }
-                    },
-                    modifier = Modifier.weight(1f)
-                ) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Icon(
-                            Icons.Outlined.Timer, null,
-                            tint = if (sleepUntil > 0L) Color.White else Color.White.copy(alpha = 0.85f),
-                            modifier = Modifier.size(32.dp)
-                        )
-                        if (sleepUntil > 0L) {
-                            Text(
-                                if (remainingSec >= 3600) "${remainingSec / 3600}h" else "${(remainingSec / 60).coerceAtLeast(1)}m",
-                                color = Color.White, fontSize = 9.sp, lineHeight = 10.sp
-                            )
-                        }
-                    }
-                }
-                // 3) 均衡器：跳系统均衡器设置页
-                IconButton(onClick = { openSystemEqualizer() }, modifier = Modifier.weight(1f)) {
-                    Icon(Icons.Outlined.Equalizer, null, tint = Color.White.copy(alpha = 0.85f), modifier = Modifier.size(32.dp))
-                }
-                // 4) 歌单
-                IconButton(onClick = onOpenQueue, modifier = Modifier.weight(1f)) {
-                    Icon(Icons.Outlined.QueueMusic, null, tint = Color.White.copy(alpha = 0.85f), modifier = Modifier.size(32.dp))
-                }
-                // 5) 更多：歌曲信息等选项
-                IconButton(onClick = { showTrackInfo = true }, modifier = Modifier.weight(1f)) {
-                    Icon(Icons.Outlined.MoreVert, null, tint = Color.White.copy(alpha = 0.85f), modifier = Modifier.size(32.dp))
-                }
-            }
+            // 底部操作行（v1.5.58：抽成独立组件，手机单栏与平板横屏共用同一份）
+            PlayerActionRow(
+                playMode = playMode,
+                sleepUntil = sleepUntil,
+                remainingSec = remainingSec,
+                onSleepClick = {
+                    if (sleepUntil > 0L) { sleepUntil = 0L; remainingSec = 0 }
+                    else { sleepH = 0; sleepM = 0; showSleepDialog = true }
+                },
+                onEqualizer = { openSystemEqualizer() },
+                onOpenQueue = onOpenQueue,
+                onMore = { showTrackInfo = true },
+            )
             Spacer(Modifier.height(8.dp))
         }
+        } // v1.5.58：平板横屏分支结束；以上为原手机单栏布局（内容未改动）
 
         // v1.5.26：数据还没到位时给一句明确提示。旧实现 queue 为空时整页只剩背景和几个
         // 空白控件（看起来像白屏），用户不知道是在恢复还是卡死。
@@ -1087,6 +1093,255 @@ fun PlayerScreen(onOpenQueue: () -> Unit = {}, backgroundRunning: Boolean = true
     // 歌曲信息底部弹窗（更多按钮）
     if (showTrackInfo && song != null) {
         TrackInfoSheet(song, ctx, onDismiss = { showTrackInfo = false })
+    }
+}
+
+/**
+ * 播放页底部操作行：播放模式 / 定时关闭 / 均衡器 / 歌单 / 更多。
+ * v1.5.58 从 PlayerScreen 内联代码抽出（内容与原来一致），手机单栏与平板横屏双栏共用一份。
+ * 固定 48dp：定时关闭开启后按钮内会多出一行倒计时文字，不固定高度就会把上面的封面/进度条顶上去。
+ */
+@Composable
+private fun PlayerActionRow(
+    playMode: PlayMode,
+    sleepUntil: Long,
+    remainingSec: Int,
+    onSleepClick: () -> Unit,
+    onEqualizer: () -> Unit,
+    onOpenQueue: () -> Unit,
+    onMore: () -> Unit,
+) {
+    // 5 items evenly weighted so center aligns with play button（对齐 Salt：图标 32dp，细线 Outlined 风格）
+    Row(Modifier.fillMaxWidth().height(48.dp), verticalAlignment = Alignment.CenterVertically) {
+        // 1) 播放模式：顺序播放(灰Repeat) → 列表循环(Repeat) → 单曲循环(RepeatOne) → 随机(Shuffle)
+        val modeIcon = when (playMode) {
+            PlayMode.SEQUENTIAL -> Icons.Outlined.Repeat
+            PlayMode.REPEAT_ALL -> Icons.Outlined.Repeat
+            PlayMode.REPEAT_ONE -> Icons.Outlined.RepeatOne
+            PlayMode.SHUFFLE -> Icons.Outlined.Shuffle
+        }
+        val modeTint = if (playMode == PlayMode.SEQUENTIAL) Color.White.copy(alpha = 0.35f) else Color.White
+        IconButton(onClick = { PlayerManager.cyclePlayMode() }, modifier = Modifier.weight(1f)) {
+            Icon(modeIcon, null, tint = modeTint, modifier = Modifier.size(32.dp))
+        }
+        // 2) 定时关闭：点击弹出时间选择器；已定时时再次点击取消
+        IconButton(onClick = onSleepClick, modifier = Modifier.weight(1f)) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                Icon(
+                    Icons.Outlined.Timer, null,
+                    tint = if (sleepUntil > 0L) Color.White else Color.White.copy(alpha = 0.85f),
+                    modifier = Modifier.size(32.dp)
+                )
+                if (sleepUntil > 0L) {
+                    Text(
+                        if (remainingSec >= 3600) "${remainingSec / 3600}h" else "${(remainingSec / 60).coerceAtLeast(1)}m",
+                        color = Color.White, fontSize = 9.sp, lineHeight = 10.sp
+                    )
+                }
+            }
+        }
+        // 3) 均衡器：跳系统均衡器设置页
+        IconButton(onClick = onEqualizer, modifier = Modifier.weight(1f)) {
+            Icon(Icons.Outlined.Equalizer, null, tint = Color.White.copy(alpha = 0.85f), modifier = Modifier.size(32.dp))
+        }
+        // 4) 歌单
+        IconButton(onClick = onOpenQueue, modifier = Modifier.weight(1f)) {
+            Icon(Icons.Outlined.QueueMusic, null, tint = Color.White.copy(alpha = 0.85f), modifier = Modifier.size(32.dp))
+        }
+        // 5) 更多：歌曲信息等选项
+        IconButton(onClick = onMore, modifier = Modifier.weight(1f)) {
+            Icon(Icons.Outlined.MoreVert, null, tint = Color.White.copy(alpha = 0.85f), modifier = Modifier.size(32.dp))
+        }
+    }
+}
+
+/**
+ * 平板横屏播放页（v1.5.58）：左侧整块封面，右侧标题 + 歌词 + 进度 + 控制。
+ *
+ * 交互：
+ *  - 右侧控制区静置 5 秒（且正在播放）自动收起，左侧封面自动铺满整屏；
+ *  - 点左侧封面任意位置重新唤出，右侧任何触摸都会重置这 5 秒（不消费事件，滑歌词/拖进度条不受影响）；
+ *  - 暂停状态不自动收起，避免把播放/暂停键藏起来；
+ *  - 左上角「⌄」与返回键同一条路径退出播放页（保留下滑窗口动画）。
+ *
+ * 布局取值：左右各占一半；右侧容器宽度做补间裁剪，内部按固定半屏宽（requiredWidth）排版，
+ * 所以收起/展开过程中文字不会跟着宽度逐帧重新换行（那会出现肉眼可见的抖动）。
+ */
+@Composable
+private fun PlayerWideContent(
+    song: Song?,
+    coverModel: Any?,
+    lrcLines: List<LrcLine>,
+    lyricSource: String,
+    candidates: List<LyricCandidate>,
+    selectedKey: String?,
+    onlineLoading: Boolean,
+    lyricsLoading: Boolean,
+    onSelectSource: (String) -> Unit,
+    onRefreshOnline: (suspend () -> Unit)?,
+    playMode: PlayMode,
+    sleepUntil: Long,
+    remainingSec: Int,
+    onSleepClick: () -> Unit,
+    onEqualizer: () -> Unit,
+    onOpenQueue: () -> Unit,
+    onMore: () -> Unit,
+    holdOpen: Boolean,
+    onClose: () -> Unit,
+) {
+    var controlsVisible by remember { mutableStateOf(true) }
+    // 最近一次触摸时间放在 AtomicLong 里而不是 Compose 状态：手指拖动每秒几十个事件，
+    // 用状态会在拖动歌词/进度条时整块重组（卡顿），这里只需要读一个数。
+    val lastTouchAt = remember { java.util.concurrent.atomic.AtomicLong(SystemClock.elapsedRealtime()) }
+    val hold by rememberUpdatedState(holdOpen)
+    val poke: () -> Unit = {
+        lastTouchAt.set(SystemClock.elapsedRealtime())
+        if (!controlsVisible) controlsVisible = true
+    }
+    LaunchedEffect(Unit) {
+        while (true) {
+            delay(250L)
+            if (controlsVisible && !hold && PlayerManager.isPlaying.value &&
+                SystemClock.elapsedRealtime() - lastTouchAt.get() > WIDE_AUTO_HIDE_MS
+            ) {
+                controlsVisible = false
+            }
+        }
+    }
+
+    BoxWithConstraints(Modifier.fillMaxSize().systemBarsPadding()) {
+        val halfW = maxWidth / 2
+        val rightW by animateDpAsState(
+            targetValue = if (controlsVisible) halfW else 0.dp,
+            animationSpec = tween(durationMillis = 320, easing = FastOutSlowInEasing),
+            label = "wideRightPane"
+        )
+        val rightAlpha by animateFloatAsState(
+            targetValue = if (controlsVisible) 1f else 0f,
+            animationSpec = tween(durationMillis = if (controlsVisible) 200 else 240),
+            label = "wideRightAlpha"
+        )
+        Row(Modifier.fillMaxSize()) {
+            // ---------------- 左：封面（铺满剩下的宽度，居中裁切，不留边） ----------------
+            Box(
+                Modifier.weight(1f).fillMaxHeight()
+                    .pointerInput(Unit) { detectTapGestures(onTap = { poke() }) }
+            ) {
+                val coverPainter = rememberAsyncImagePainter(model = coverModel)
+                var lastCoverPainter by remember { mutableStateOf<Painter?>(null) }
+                val coverLoaded = coverPainter.state is AsyncImagePainter.State.Success
+                if (coverLoaded) lastCoverPainter = coverPainter
+                Image(
+                    painter = if (coverLoaded) coverPainter else (lastCoverPainter ?: coverPainter),
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+                IconButton(
+                    onClick = onClose,
+                    modifier = Modifier.align(Alignment.TopStart).padding(start = 8.dp, top = 8.dp)
+                ) {
+                    Icon(
+                        Icons.Filled.KeyboardArrowDown,
+                        contentDescription = "收起播放页",
+                        tint = Color.White.copy(alpha = 0.9f),
+                        modifier = Modifier.size(34.dp)
+                    )
+                }
+                // 控制区收起后给一行极淡提示，免得用户不知道点哪里
+                val hintAlpha by animateFloatAsState(
+                    targetValue = if (controlsVisible) 0f else 1f,
+                    animationSpec = tween(durationMillis = 300),
+                    label = "wideHint"
+                )
+                if (hintAlpha > 0.01f) {
+                    Text(
+                        "点封面显示控制",
+                        color = Color.White.copy(alpha = 0.5f * hintAlpha),
+                        fontSize = 13.sp,
+                        modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 18.dp)
+                    )
+                }
+            }
+            // ---------------- 右：歌词 + 控制（可自动隐藏） ----------------
+            Box(Modifier.width(rightW).fillMaxHeight().clipToBounds()) {
+                Box(
+                    Modifier.requiredWidth(halfW).fillMaxHeight().alpha(rightAlpha)
+                        .pointerInput(Unit) {
+                            // 只观察触摸、不消费事件：滑歌词、拖进度条仍由子组件处理，这里只负责重置静置计时
+                            awaitPointerEventScope {
+                                while (true) {
+                                    awaitPointerEvent(PointerEventPass.Initial)
+                                    poke()
+                                }
+                            }
+                        }
+                ) {
+                    Column(
+                        Modifier.fillMaxSize()
+                            .padding(start = 32.dp, end = 28.dp, top = 12.dp, bottom = 10.dp)
+                    ) {
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text(
+                                    song?.title ?: "—",
+                                    color = Color.White,
+                                    fontSize = 30.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    song?.artist ?: "",
+                                    color = Color.White.copy(alpha = 0.62f),
+                                    fontSize = 16.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            IconButton(onClick = onMore) {
+                                Icon(
+                                    Icons.Filled.MoreVert, null,
+                                    tint = Color.White.copy(alpha = 0.85f),
+                                    modifier = Modifier.size(24.dp)
+                                )
+                            }
+                        }
+                        Spacer(Modifier.height(4.dp))
+                        Box(Modifier.fillMaxWidth().weight(1f)) {
+                            // 字号按大屏放大到 24sp（手机端仍 20sp），当前句锚点上提值同步放大，保持"正中偏上两行"
+                            LyricPanelContent(
+                                lrcLines = lrcLines,
+                                lyricSource = lyricSource,
+                                candidates = candidates,
+                                selectedKey = selectedKey,
+                                onlineLoading = onlineLoading,
+                                lyricsLoading = lyricsLoading,
+                                onSelectSource = onSelectSource,
+                                onRefreshOnline = onRefreshOnline,
+                                lyricFontSp = 24.sp,
+                                lyricAnchorUpDp = 126.dp,
+                            )
+                        }
+                        Spacer(Modifier.height(4.dp))
+                        PlayerProgressRow()
+                        Spacer(Modifier.height(2.dp))
+                        PlayerControlsRow()
+                        Spacer(Modifier.height(2.dp))
+                        PlayerActionRow(
+                            playMode = playMode,
+                            sleepUntil = sleepUntil,
+                            remainingSec = remainingSec,
+                            onSleepClick = onSleepClick,
+                            onEqualizer = onEqualizer,
+                            onOpenQueue = onOpenQueue,
+                            onMore = onMore,
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -2019,6 +2274,9 @@ private fun LyricPanelContent(
     lyricsLoading: Boolean,
     onSelectSource: (String) -> Unit,
     onRefreshOnline: (suspend () -> Unit)?,
+    // v1.5.58：歌词字号与"当前句锚点上提量"改成参数——手机 20sp/106dp 不变，平板横屏 24sp/126dp
+    lyricFontSp: TextUnit = 20.sp,
+    lyricAnchorUpDp: Dp = 106.dp,
 ) {
     val pos by PlayerManager.positionMs.collectAsStateWithLifecycle()
     // 歌词整体时间校准（v1.5.55）：正=歌词提前，负=延后；作用于当前句判定与逐字扫色
@@ -2049,8 +2307,8 @@ private fun LyricPanelContent(
     // 底部来源 chip 悬浮条预留高度：LazyColumn 底部内缩该高度，歌词视口不进入 chip 条带，从布局上杜绝穿字重叠（v1.5.44）
     val chipReserveDp = 36.dp
     // v1.5.49：当前高亮句锚点从视口正中向上提“两行歌词”的距离（用户反馈不要放在正中间）。
-    // 单行歌词步进 ≈ 20sp 正文行盒(~26dp) + 组末 27dp 间距 ≈ 53dp，两行约 106dp；真机若想再高/低可微调此值。
-    val lyricAnchorUpDp = 106.dp
+    // 单行歌词步进 ≈ 正文行盒(~26dp @20sp) + 组末 27dp 间距 ≈ 53dp，两行约 106dp；
+    // v1.5.58 起该值改为函数参数（lyricAnchorUpDp，默认 106dp，平板横屏按 24sp 字号传 126dp）。
     // clipToBounds：歌词自动换行后内容可能高于面板，超出部分裁掉，避免压到下方进度条/控制键
     BoxWithConstraints(Modifier.fillMaxSize().clipToBounds(), contentAlignment = Alignment.TopStart) {
         // 歌词视口高度（扣除底部 chip 预留条）。原上下各半高把当前组锚在正中；v1.5.49 改为
@@ -2186,7 +2444,7 @@ private fun LyricPanelContent(
                                     Text(
                                         displayText,
                                         color = Color.White.copy(alpha = 0.42f),
-                                        fontSize = 20.sp,
+                                        fontSize = lyricFontSp,
                                         fontWeight = FontWeight.Bold,
                                         maxLines = Int.MAX_VALUE,
                                         modifier = Modifier.fillMaxWidth()
@@ -2197,7 +2455,7 @@ private fun LyricPanelContent(
                                     Text(
                                         displayText,
                                         color = Color.White,
-                                        fontSize = 20.sp,
+                                        fontSize = lyricFontSp,
                                         fontWeight = FontWeight.Bold,
                                         maxLines = Int.MAX_VALUE,
                                         onTextLayout = { lyricLayout = it },
@@ -2248,7 +2506,7 @@ private fun LyricPanelContent(
                                 Text(
                                     line.text,
                                     color = Color.White,
-                                    fontSize = 20.sp,
+                                    fontSize = lyricFontSp,
                                     fontWeight = FontWeight.Bold,
                                     maxLines = Int.MAX_VALUE,
                                     modifier = Modifier.fillMaxWidth()
@@ -2258,7 +2516,7 @@ private fun LyricPanelContent(
                             Text(
                                 line.text,
                                 color = Color.White.copy(alpha = if (gi == activeGroupIdx) 0.55f else 0.38f),
-                                fontSize = 20.sp,
+                                fontSize = lyricFontSp,
                                 maxLines = Int.MAX_VALUE,
                                 modifier = Modifier.fillMaxWidth()
                             )

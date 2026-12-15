@@ -88,9 +88,10 @@ private val PAD_SIDEBAR_WIDTH = 236.dp
  *
  * 判据用 smallestScreenWidthDp >= 600（Android 判定平板的标准 sw600dp，手机横屏不会命中），
  * 再要求当前横向，保证平板竖屏仍沿用手机单栏 + 抽屉的布局。
+ * v1.5.58：播放页也复用它（平板横屏 → 左封面 + 右歌词/控制），所以从 private 放开为 internal。
  */
 @Composable
-private fun isWideLayout(): Boolean {
+internal fun isWideLayout(): Boolean {
     val cfg = LocalConfiguration.current
     return cfg.smallestScreenWidthDp >= 600 && cfg.screenWidthDp > cfg.screenHeightDp
 }
