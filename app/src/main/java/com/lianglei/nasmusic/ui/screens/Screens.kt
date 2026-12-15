@@ -346,7 +346,8 @@ fun AlbumGridScreen(songs: List<Song>, onOpenAlbum: (Long) -> Unit) {
             }
         }
         LazyVerticalGrid(
-            columns = GridCells.Fixed(2),
+            // v1.5.57：按可用宽度自适应列数——手机仍是 2 列，平板横屏自动铺更多列，封面不再被拉得过大
+            columns = GridCells.Adaptive(minSize = 168.dp),
             contentPadding = PaddingValues(12.dp),
             modifier = Modifier.weight(1f)
         ) {

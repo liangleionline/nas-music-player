@@ -4,6 +4,7 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
@@ -19,6 +20,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
@@ -77,6 +79,21 @@ private val systemEntries = listOf(
 )
 
 private val DRAWER_WIDTH = 200.dp
+
+/** v1.5.57：平板横屏常驻侧栏宽度（比抽屉宽一点，图标 + 文字更舒展） */
+private val PAD_SIDEBAR_WIDTH = 236.dp
+
+/**
+ * v1.5.57：是否走大屏双栏（平板 + 横屏）。
+ *
+ * 判据用 smallestScreenWidthDp >= 600（Android 判定平板的标准 sw600dp，手机横屏不会命中），
+ * 再要求当前横向，保证平板竖屏仍沿用手机单栏 + 抽屉的布局。
+ */
+@Composable
+private fun isWideLayout(): Boolean {
+    val cfg = LocalConfiguration.current
+    return cfg.smallestScreenWidthDp >= 600 && cfg.screenWidthDp > cfg.screenHeightDp
+}
 
 /** 迷你播放条高度：v1.5.18 起播放条固定在 HomeRoot 顶层，Scaffold 只留同高占位 */
 private val MINI_PLAYER_HEIGHT = 56.dp
@@ -140,6 +157,23 @@ fun HomeRoot() {
         }
     }
 
+    // v1.5.57：大屏平板横屏改用常驻侧栏（不再有抽屉推拉）；手机与平板竖屏仍走原抽屉。
+    val isWide = isWideLayout()
+
+    if (isWide) {
+        Box(Modifier.fillMaxSize()) {
+            HomeContent(
+                nav = nav,
+                searchTriggerState = searchTriggerState,
+                drawerOpenState = drawerOpenState,
+                onOpenDrawer = {},
+                onCloseDrawer = {},
+                isWide = true
+            )
+        }
+        return
+    }
+
     Box(Modifier.fillMaxSize()) {
     AndroidView(
         factory = { ctx ->
@@ -159,7 +193,8 @@ fun HomeRoot() {
                         searchTriggerState = searchTriggerState,
                         drawerOpenState = drawerOpenState,
                         onOpenDrawer = { drawerLayoutRef?.openDrawer(GravityCompat.START) },
-                        onCloseDrawer = { drawerLayoutRef?.closeDrawer(GravityCompat.START) }
+                        onCloseDrawer = { drawerLayoutRef?.closeDrawer(GravityCompat.START) },
+                        isWide = false
                     )
                 }
             }
@@ -209,6 +244,13 @@ fun HomeRoot() {
 
     // v1.5.18 固定播放条：迷你播放条画在抽屉层之上（页面被推开时它不跟着走），
     // 全局只有这一份，抽屉开合/页面切换都影响不到它的位置。
+    HomeMiniPlayer(context, Modifier.align(Alignment.BottomCenter).fillMaxWidth())
+    }
+}
+
+/** 迷你播放条（手机 / 平板共用）：抽状态 + 打开播放页 / 队列页。 */
+@Composable
+private fun HomeMiniPlayer(context: Context, modifier: Modifier = Modifier) {
     val queue by PlayerManager.queue.collectAsStateWithLifecycle()
     val currentIndex by PlayerManager.currentIndex.collectAsStateWithLifecycle()
     val isPlaying by PlayerManager.isPlaying.collectAsStateWithLifecycle()
@@ -227,9 +269,8 @@ fun HomeRoot() {
             )
             (context as? android.app.Activity)?.overridePendingTransition(R.anim.slide_in_bottom, 0)
         },
-        modifier = Modifier.align(Alignment.BottomCenter).fillMaxWidth()
+        modifier = modifier
     )
-    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -239,7 +280,8 @@ private fun HomeContent(
     searchTriggerState: MutableState<Boolean>,
     drawerOpenState: MutableState<Boolean>,
     onOpenDrawer: () -> Unit,
-    onCloseDrawer: () -> Unit
+    onCloseDrawer: () -> Unit,
+    isWide: Boolean = false
 ) {
     val context = LocalContext.current
     val backStack by nav.currentBackStackEntryAsState()
@@ -292,7 +334,18 @@ private fun HomeContent(
         else -> "NAS Music"
     }
 
-    Box(Modifier.fillMaxSize()) {
+    // v1.5.57：平板横屏 = 左侧常驻导航栏 + 右侧内容（不再推拉抽屉）；手机/平板竖屏仍是单栏 + 抽屉。
+    Row(Modifier.fillMaxSize()) {
+        if (isWide) {
+            PadSidebar(nav = nav, currentRoute = currentRoute)
+            // 侧栏与内容区之间的 1dp 细线（深色主题下两者都接近纯黑，靠它区分层级）
+            Box(
+                Modifier.width(1.dp).fillMaxHeight()
+                    .background(MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+            )
+        }
+        // 右侧内容区：手机/竖屏时 weight(1f) 即整屏宽（行为与改造前一致），平板横屏时=屏宽-侧栏宽
+        Box(Modifier.weight(1f).fillMaxHeight()) {
         Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
@@ -301,17 +354,26 @@ private fun HomeContent(
             CenterAlignedTopAppBar(
                 title = { Text(title, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, fontSize = 18.sp) },
                 navigationIcon = {
-                    IconButton(onClick = {
-                        if (isDetail) nav.popBackStack()
-                        else if (drawerOpen) onCloseDrawer()
-                        else onOpenDrawer()
-                    }) {
-                        Icon(
-                            if (isDetail) Icons.Filled.ArrowBack
-                            else if (drawerOpen) Icons.Filled.Close
-                            else Icons.Filled.Menu,
-                            null
-                        )
+                    // 平板横屏侧栏常驻：不再需要菜单按钮，只有详情页保留返回箭头
+                    if (isWide) {
+                        if (isDetail) {
+                            IconButton(onClick = { nav.popBackStack() }) {
+                                Icon(Icons.Filled.ArrowBack, null)
+                            }
+                        }
+                    } else {
+                        IconButton(onClick = {
+                            if (isDetail) nav.popBackStack()
+                            else if (drawerOpen) onCloseDrawer()
+                            else onOpenDrawer()
+                        }) {
+                            Icon(
+                                if (isDetail) Icons.Filled.ArrowBack
+                                else if (drawerOpen) Icons.Filled.Close
+                                else Icons.Filled.Menu,
+                                null
+                            )
+                        }
                     }
                 },
                 actions = {
@@ -430,6 +492,12 @@ private fun HomeContent(
             }
         }
     }
+        // 平板横屏：播放条只铺右侧内容区，左侧侧栏保持通高，不会被播放条截断
+        if (isWide) {
+            HomeMiniPlayer(context, Modifier.align(Alignment.BottomCenter).fillMaxWidth())
+        }
+        }
+    }
 
     // NAS 断线自动重连耗尽后的询问弹窗（v1.4.58）：
     // 已自动重试 5 次仍失败 → 用户选择"继续重试"或"切回本地"
@@ -455,7 +523,6 @@ private fun HomeContent(
                 Text(stringResource(R.string.playback_failed_msg), fontSize = 14.sp)
             }
         )
-    }
     }
 }
 
@@ -528,7 +595,7 @@ private fun DrawerPanel(
             }
             Spacer(Modifier.height(4.dp))
             Text(stringResource(R.string.drawer_media_lib), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(start = 16.dp, bottom = 4.dp))
-            DrawerGroup(mainEntries) { route ->
+            DrawerGroup(mainEntries, currentRoute) { route ->
                 onCloseDrawer()
                 // 已在目标页则不再导航（避免 NavHost 转场动画覆盖产生重影）
                 if (route != currentRoute) {
@@ -540,7 +607,7 @@ private fun DrawerPanel(
             }
             Spacer(Modifier.height(8.dp))
             Text(stringResource(R.string.drawer_system), fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(start = 16.dp, bottom = 4.dp))
-            DrawerGroup(systemEntries) { route ->
+            DrawerGroup(systemEntries, currentRoute) { route ->
                 onCloseDrawer()
                 if (route != currentRoute) {
                     nav.navigate(route) { launchSingleTop = true }
@@ -553,15 +620,127 @@ private fun DrawerPanel(
 }
 
 @Composable
-private fun DrawerGroup(entries: List<DrawerEntry>, onClick: (String) -> Unit) {
+private fun DrawerGroup(entries: List<DrawerEntry>, selectedRoute: String? = null, onClick: (String) -> Unit) {
     entries.forEach { e ->
+        val selected = e.route == selectedRoute
         Row(
-            Modifier.fillMaxWidth().clickable { onClick(e.route) }.padding(horizontal = 12.dp, vertical = 11.dp),
+            Modifier.fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 1.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.13f) else Color.Transparent)
+                .clickable { onClick(e.route) }
+                .padding(horizontal = 12.dp, vertical = 11.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Icon(e.icon, null, tint = e.tint, modifier = Modifier.size(22.dp))
             Spacer(Modifier.width(20.dp))
-            Text(stringResource(e.labelRes), fontSize = 15.sp)
+            Text(
+                stringResource(e.labelRes),
+                fontSize = 15.sp,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal
+            )
+        }
+    }
+}
+
+/**
+ * v1.5.57：平板横屏常驻侧栏。
+ *
+ * 与抽屉的区别：始终可见、不用拉；当前页高亮，点一下直接切，不用先开再点再关。
+ * 结构与抽屉一致（音源卡 + 媒体库 + 系统），侧栏通高，底部不铺播放条。
+ */
+@Composable
+private fun PadSidebar(nav: NavHostController, currentRoute: String?) {
+    val scope = rememberCoroutineScope()
+    val currentSource by SourceManager.current.collectAsStateWithLifecycle()
+
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        modifier = Modifier.width(PAD_SIDEBAR_WIDTH).fillMaxHeight()
+    ) {
+        Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+            Spacer(Modifier.height(26.dp))
+            Text(
+                "NAS Music",
+                fontWeight = FontWeight.Bold,
+                fontSize = 19.sp,
+                modifier = Modifier.padding(horizontal = 20.dp)
+            )
+            Spacer(Modifier.height(14.dp))
+            // 音源卡：当前音源 + 一键切换 / 进 NAS 库
+            Card(
+                Modifier.fillMaxWidth().padding(horizontal = 14.dp),
+                shape = RoundedCornerShape(14.dp),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+            ) {
+                Column(Modifier.padding(12.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            if (currentSource == MusicSource.FEINIU) Icons.Filled.CloudDone else Icons.Filled.Cloud,
+                            null, tint = Color(0xFF1F6FEB), modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            if (currentSource == MusicSource.FEINIU)
+                                stringResource(R.string.source_prefix, stringResource(R.string.source_feiniu))
+                            else
+                                stringResource(R.string.source_prefix, stringResource(R.string.source_local)),
+                            fontWeight = FontWeight.SemiBold, fontSize = 14.sp
+                        )
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        Modifier.fillMaxWidth().clickable {
+                            scope.launch {
+                                if (currentSource == MusicSource.FEINIU) {
+                                    SourceManager.switchTo(MusicSource.LOCAL)
+                                } else if (currentRoute != "library") {
+                                    nav.navigate("library") { launchSingleTop = true }
+                                }
+                            }
+                        }.padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(Icons.Filled.SwapHoriz, null, tint = Color(0xFF1F6FEB), modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            if (currentSource == MusicSource.FEINIU)
+                                stringResource(R.string.switch_local_music)
+                            else
+                                stringResource(R.string.open_nas_library),
+                            color = Color(0xFF1F6FEB), fontSize = 13.sp
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(20.dp))
+            Text(
+                stringResource(R.string.drawer_media_lib),
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(start = 20.dp, bottom = 6.dp)
+            )
+            DrawerGroup(mainEntries, currentRoute) { route ->
+                if (route != currentRoute) {
+                    nav.navigate(route) {
+                        launchSingleTop = true
+                        popUpTo(0) { inclusive = true }
+                    }
+                }
+            }
+            Spacer(Modifier.height(18.dp))
+            Text(
+                stringResource(R.string.drawer_system),
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(start = 20.dp, bottom = 6.dp)
+            )
+            DrawerGroup(systemEntries, currentRoute) { route ->
+                if (route != currentRoute) {
+                    nav.navigate(route) { launchSingleTop = true }
+                }
+            }
+            Spacer(Modifier.height(24.dp))
         }
     }
 }
