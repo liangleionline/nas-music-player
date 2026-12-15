@@ -5,7 +5,6 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
@@ -42,7 +41,6 @@ import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
-import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onSizeChanged
@@ -239,9 +237,6 @@ private const val LRC_DUP_MERGE_WINDOW_MS = 2000L
 
 /** 当前演唱句整体轻微上移的距离（dp）：卡拉 OK 演唱时当前句浮起一点，切句平滑回位；真机想更明显/更弱可调此值 */
 private val LYRIC_ACTIVE_LIFT_DP = 6.dp
-
-/** v1.5.58：平板横屏播放页右侧控制区静置多久自动隐藏（点左侧封面重新唤出） */
-private const val WIDE_AUTO_HIDE_MS = 5000L
 
 private fun lrcTimeToMs(min: String, sec: String, frac: String): Long {
     // 小数部分位数决定单位：1 位=十分之一秒(×100)，2 位=百分之一秒(×10)，3 位及以上=毫秒(×1)
@@ -840,7 +835,6 @@ fun PlayerScreen(onOpenQueue: () -> Unit = {}, backgroundRunning: Boolean = true
                 onEqualizer = { openSystemEqualizer() },
                 onOpenQueue = onOpenQueue,
                 onMore = { showTrackInfo = true },
-                holdOpen = showTrackInfo || showSleepDialog,
                 onClose = {
                     (ctx.findActivity() as? androidx.activity.ComponentActivity)
                         ?.onBackPressedDispatcher?.onBackPressed()
@@ -1156,16 +1150,13 @@ private fun PlayerActionRow(
 }
 
 /**
- * 平板横屏播放页（v1.5.58）：左侧整块封面，右侧标题 + 歌词 + 进度 + 控制。
+ * 平板横屏播放页（v1.5.58 双栏；v1.5.59 去掉自动收起、封面改 1:1 完整显示）。
  *
- * 交互：
- *  - 右侧控制区静置 5 秒（且正在播放）自动收起，左侧封面自动铺满整屏；
- *  - 点左侧封面任意位置重新唤出，右侧任何触摸都会重置这 5 秒（不消费事件，滑歌词/拖进度条不受影响）；
- *  - 暂停状态不自动收起，避免把播放/暂停键藏起来；
- *  - 左上角「⌄」与返回键同一条路径退出播放页（保留下滑窗口动画）。
- *
- * 布局取值：左右各占一半；右侧容器宽度做补间裁剪，内部按固定半屏宽（requiredWidth）排版，
- * 所以收起/展开过程中文字不会跟着宽度逐帧重新换行（那会出现肉眼可见的抖动）。
+ * 布局：左侧封面，右侧标题 + 歌词 + 进度 + 控制，两栏等宽常驻。
+ * 封面按 1:1 完整显示（ContentScale.Fit，不裁切、也不放大铺满）：多数歌曲没有高清方图，
+ * 硬铺全屏既会糊，又会把上下裁掉，观感反而更差；这里只按面板高度缩放到正方形，居中留白。
+ * 右侧控制区不自动隐藏——用户明确不需要（封面常驻可见更实用，控制也一直可点）。
+ * 左上角「⌄」与返回键同一条路径退出播放页（保留下滑窗口动画）。
  */
 @Composable
 private fun PlayerWideContent(
@@ -1186,161 +1177,99 @@ private fun PlayerWideContent(
     onEqualizer: () -> Unit,
     onOpenQueue: () -> Unit,
     onMore: () -> Unit,
-    holdOpen: Boolean,
     onClose: () -> Unit,
 ) {
-    var controlsVisible by remember { mutableStateOf(true) }
-    // 最近一次触摸时间放在 AtomicLong 里而不是 Compose 状态：手指拖动每秒几十个事件，
-    // 用状态会在拖动歌词/进度条时整块重组（卡顿），这里只需要读一个数。
-    val lastTouchAt = remember { java.util.concurrent.atomic.AtomicLong(SystemClock.elapsedRealtime()) }
-    val hold by rememberUpdatedState(holdOpen)
-    val poke: () -> Unit = {
-        lastTouchAt.set(SystemClock.elapsedRealtime())
-        if (!controlsVisible) controlsVisible = true
-    }
-    LaunchedEffect(Unit) {
-        while (true) {
-            delay(250L)
-            if (controlsVisible && !hold && PlayerManager.isPlaying.value &&
-                SystemClock.elapsedRealtime() - lastTouchAt.get() > WIDE_AUTO_HIDE_MS
+    Row(Modifier.fillMaxSize().systemBarsPadding()) {
+        // ---------------- 左：封面（1:1 完整显示，不裁切、不铺满） ----------------
+        Box(
+            Modifier.weight(1f).fillMaxHeight().padding(32.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            val coverPainter = rememberAsyncImagePainter(model = coverModel)
+            var lastCoverPainter by remember { mutableStateOf<Painter?>(null) }
+            val coverLoaded = coverPainter.state is AsyncImagePainter.State.Success
+            if (coverLoaded) lastCoverPainter = coverPainter
+            Image(
+                painter = if (coverLoaded) coverPainter else (lastCoverPainter ?: coverPainter),
+                contentDescription = null,
+                contentScale = ContentScale.Fit,
+                modifier = Modifier.fillMaxHeight().aspectRatio(1f)
+                    .clip(RoundedCornerShape(16.dp))
+            )
+            IconButton(
+                onClick = onClose,
+                modifier = Modifier.align(Alignment.TopStart)
             ) {
-                controlsVisible = false
+                Icon(
+                    Icons.Filled.KeyboardArrowDown,
+                    contentDescription = "收起播放页",
+                    tint = Color.White.copy(alpha = 0.9f),
+                    modifier = Modifier.size(34.dp)
+                )
             }
         }
-    }
-
-    BoxWithConstraints(Modifier.fillMaxSize().systemBarsPadding()) {
-        val halfW = maxWidth / 2
-        val rightW by animateDpAsState(
-            targetValue = if (controlsVisible) halfW else 0.dp,
-            animationSpec = tween(durationMillis = 320, easing = FastOutSlowInEasing),
-            label = "wideRightPane"
-        )
-        val rightAlpha by animateFloatAsState(
-            targetValue = if (controlsVisible) 1f else 0f,
-            animationSpec = tween(durationMillis = if (controlsVisible) 200 else 240),
-            label = "wideRightAlpha"
-        )
-        Row(Modifier.fillMaxSize()) {
-            // ---------------- 左：封面（铺满剩下的宽度，居中裁切，不留边） ----------------
-            Box(
-                Modifier.weight(1f).fillMaxHeight()
-                    .pointerInput(Unit) { detectTapGestures(onTap = { poke() }) }
-            ) {
-                val coverPainter = rememberAsyncImagePainter(model = coverModel)
-                var lastCoverPainter by remember { mutableStateOf<Painter?>(null) }
-                val coverLoaded = coverPainter.state is AsyncImagePainter.State.Success
-                if (coverLoaded) lastCoverPainter = coverPainter
-                Image(
-                    painter = if (coverLoaded) coverPainter else (lastCoverPainter ?: coverPainter),
-                    contentDescription = null,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize()
-                )
-                IconButton(
-                    onClick = onClose,
-                    modifier = Modifier.align(Alignment.TopStart).padding(start = 8.dp, top = 8.dp)
-                ) {
-                    Icon(
-                        Icons.Filled.KeyboardArrowDown,
-                        contentDescription = "收起播放页",
-                        tint = Color.White.copy(alpha = 0.9f),
-                        modifier = Modifier.size(34.dp)
-                    )
-                }
-                // 控制区收起后给一行极淡提示，免得用户不知道点哪里
-                val hintAlpha by animateFloatAsState(
-                    targetValue = if (controlsVisible) 0f else 1f,
-                    animationSpec = tween(durationMillis = 300),
-                    label = "wideHint"
-                )
-                if (hintAlpha > 0.01f) {
+        // ---------------- 右：标题 + 歌词 + 进度 + 控制（常驻显示） ----------------
+        Column(
+            Modifier.weight(1f).fillMaxHeight()
+                .padding(start = 16.dp, end = 28.dp, top = 12.dp, bottom = 10.dp)
+        ) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
                     Text(
-                        "点封面显示控制",
-                        color = Color.White.copy(alpha = 0.5f * hintAlpha),
-                        fontSize = 13.sp,
-                        modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 18.dp)
+                        song?.title ?: "—",
+                        color = Color.White,
+                        fontSize = 30.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        song?.artist ?: "",
+                        color = Color.White.copy(alpha = 0.62f),
+                        fontSize = 16.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                IconButton(onClick = onMore) {
+                    Icon(
+                        Icons.Filled.MoreVert, null,
+                        tint = Color.White.copy(alpha = 0.85f),
+                        modifier = Modifier.size(24.dp)
                     )
                 }
             }
-            // ---------------- 右：歌词 + 控制（可自动隐藏） ----------------
-            Box(Modifier.width(rightW).fillMaxHeight().clipToBounds()) {
-                Box(
-                    Modifier.requiredWidth(halfW).fillMaxHeight().alpha(rightAlpha)
-                        .pointerInput(Unit) {
-                            // 只观察触摸、不消费事件：滑歌词、拖进度条仍由子组件处理，这里只负责重置静置计时
-                            awaitPointerEventScope {
-                                while (true) {
-                                    awaitPointerEvent(PointerEventPass.Initial)
-                                    poke()
-                                }
-                            }
-                        }
-                ) {
-                    Column(
-                        Modifier.fillMaxSize()
-                            .padding(start = 32.dp, end = 28.dp, top = 12.dp, bottom = 10.dp)
-                    ) {
-                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                            Column(Modifier.weight(1f)) {
-                                Text(
-                                    song?.title ?: "—",
-                                    color = Color.White,
-                                    fontSize = 30.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                                Spacer(Modifier.height(4.dp))
-                                Text(
-                                    song?.artist ?: "",
-                                    color = Color.White.copy(alpha = 0.62f),
-                                    fontSize = 16.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                            IconButton(onClick = onMore) {
-                                Icon(
-                                    Icons.Filled.MoreVert, null,
-                                    tint = Color.White.copy(alpha = 0.85f),
-                                    modifier = Modifier.size(24.dp)
-                                )
-                            }
-                        }
-                        Spacer(Modifier.height(4.dp))
-                        Box(Modifier.fillMaxWidth().weight(1f)) {
-                            // 字号按大屏放大到 24sp（手机端仍 20sp），当前句锚点上提值同步放大，保持"正中偏上两行"
-                            LyricPanelContent(
-                                lrcLines = lrcLines,
-                                lyricSource = lyricSource,
-                                candidates = candidates,
-                                selectedKey = selectedKey,
-                                onlineLoading = onlineLoading,
-                                lyricsLoading = lyricsLoading,
-                                onSelectSource = onSelectSource,
-                                onRefreshOnline = onRefreshOnline,
-                                lyricFontSp = 24.sp,
-                                lyricAnchorUpDp = 126.dp,
-                            )
-                        }
-                        Spacer(Modifier.height(4.dp))
-                        PlayerProgressRow()
-                        Spacer(Modifier.height(2.dp))
-                        PlayerControlsRow()
-                        Spacer(Modifier.height(2.dp))
-                        PlayerActionRow(
-                            playMode = playMode,
-                            sleepUntil = sleepUntil,
-                            remainingSec = remainingSec,
-                            onSleepClick = onSleepClick,
-                            onEqualizer = onEqualizer,
-                            onOpenQueue = onOpenQueue,
-                            onMore = onMore,
-                        )
-                    }
-                }
+            Spacer(Modifier.height(4.dp))
+            Box(Modifier.fillMaxWidth().weight(1f)) {
+                // 字号按大屏放大到 24sp（手机端仍 20sp），当前句锚点上提值同步放大，保持"正中偏上两行"
+                LyricPanelContent(
+                    lrcLines = lrcLines,
+                    lyricSource = lyricSource,
+                    candidates = candidates,
+                    selectedKey = selectedKey,
+                    onlineLoading = onlineLoading,
+                    lyricsLoading = lyricsLoading,
+                    onSelectSource = onSelectSource,
+                    onRefreshOnline = onRefreshOnline,
+                    lyricFontSp = 24.sp,
+                    lyricAnchorUpDp = 126.dp,
+                )
             }
+            Spacer(Modifier.height(4.dp))
+            PlayerProgressRow()
+            Spacer(Modifier.height(2.dp))
+            PlayerControlsRow()
+            Spacer(Modifier.height(2.dp))
+            PlayerActionRow(
+                playMode = playMode,
+                sleepUntil = sleepUntil,
+                remainingSec = remainingSec,
+                onSleepClick = onSleepClick,
+                onEqualizer = onEqualizer,
+                onOpenQueue = onOpenQueue,
+                onMore = onMore,
+            )
         }
     }
 }
