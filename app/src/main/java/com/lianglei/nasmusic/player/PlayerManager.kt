@@ -353,6 +353,27 @@ object PlayerManager {
 
     fun next() = controller?.seekToNext().let {}
     fun prev() = controller?.seekToPrevious().let {}
+
+    /**
+     * v1.5.60：迷你播放条左右滑动切歌专用。
+     *
+     * 和 [prev] 的区别：seekToPrevious() 有"播放超过 3 秒就重播当前曲"的语义，
+     * 滑动切歌时用户要的是明确的"换到上一首"，所以这里走 seekToPreviousMediaItem()。
+     * 返回 false 表示队列到头了（没有可切的目标），调用方据此把动画弹回去。
+     */
+    fun nextTrack(): Boolean {
+        val c = controller ?: return false
+        if (!c.hasNextMediaItem()) return false
+        c.seekToNextMediaItem()
+        return true
+    }
+
+    fun prevTrack(): Boolean {
+        val c = controller ?: return false
+        if (!c.hasPreviousMediaItem()) return false
+        c.seekToPreviousMediaItem()
+        return true
+    }
     fun seekTo(ms: Long) { controller?.seekTo(ms); _positionMs.value = ms; saveState() }
 
     /** 随机播放按钮：顺序播放 → 列表循环 → 单曲循环 → 随机播放，循环切换 */

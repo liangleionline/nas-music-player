@@ -212,4 +212,8 @@
     <!-- 队列页 -->
     <string name="queue_title">播放队列</string>
     <string name="clear">清除</string>
+
+    <!-- 迷你播放条滑动切歌（v1.5.60） -->
+    <string name="mini_swipe_next">下一首</string>
+    <string name="mini_swipe_prev">上一首</string>
 </resources>

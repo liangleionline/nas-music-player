@@ -1,11 +1,18 @@
 package com.lianglei.nasmusic.ui
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.AnimationSpec
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearOutSlowInEasing
+import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
@@ -19,11 +26,17 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -55,8 +68,13 @@ import com.lianglei.nasmusic.data.MusicSource
 import com.lianglei.nasmusic.data.Song
 import com.lianglei.nasmusic.data.SourceManager
 import com.lianglei.nasmusic.player.PlayerManager
+import com.lianglei.nasmusic.player.PlayMode
 import com.lianglei.nasmusic.ui.screens.*
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.math.abs
 
 data class DrawerEntry(val labelRes: Int, val icon: ImageVector, val tint: Color, val route: String)
 
@@ -746,6 +764,31 @@ private fun PadSidebar(nav: NavHostController, currentRoute: String?) {
     }
 }
 
+/** v1.5.60：播放条滑动切歌的触感参数（按视频里的 Salt Player 逐帧量出来的量级） */
+private const val MINI_SWIPE_COMMIT_FRACTION = 0.26f // 拖过文本区宽度的 26% 就切歌
+private const val MINI_SWIPE_FLING_VELOCITY = 1100f  // 快速甩动（px/s）也直接切歌
+private const val MINI_SWIPE_EXIT_MS = 120           // 旧文字滑出（手指离开时还没滑干净的话补完）
+private const val MINI_SWIPE_ENTER_MS = 260          // 新文字从同侧滑入
+private const val MINI_SWIPE_ENTER_FRACTION = 0.16f  // 新文字入场起点：先被裁掉一小截再拉正
+private const val MINI_SWIPE_HINT_LEAD = 1.55f       // 「下一首 / 上一首」提示相对手指的移动倍速
+private const val MINI_SWIPE_HINT_START = 0.55f      // 提示的起始位置（正好在文本区右侧/左侧外）
+private const val MINI_SWIPE_EDGE_LIMIT = 0.18f      // 队列到头时，反方向最多只能拉这么多
+private const val MINI_SWIPE_COVER_FADE_MS = 220     // 封面交叉溶解时长
+
+/**
+ * 迷你播放条（手机 / 平板共用）。
+ *
+ * v1.5.60：左右滑动切歌，手感对齐 Salt Player 的录屏：
+ *  - 起手后标题/歌手整块按 1:1 跟手横移，被文本区裁掉，像被"推出"播放条；
+ *  - 「下一首 / 上一首」提示从滑动方向的另一侧滑进来，拖到阈值时正好停在中间；
+ *  - 松手过阈值（或甩得够快）→ 旧文字补齐滑出 → 切歌 → 新文字从同侧滑入拉正；
+ *   不足阈值 → 带弹簧回弹，内容退回原位；
+ *  - 换歌瞬间封面原地交叉溶解（不位移、不缩放），和录屏里一致；
+ *  - 队列到头时该方向有阻尼，拉不动，也不会误触发切歌。
+ *
+ * 实现上位移全部写在 graphicsLayer 里（绘制阶段读状态），拖动过程只重绘、不重组，
+ * 保证 60/120Hz 下跟着手指走，不会因为每次移动都重组掉帧。
+ */
 @Composable
 private fun MiniPlayer(
     song: Song?,
@@ -755,23 +798,156 @@ private fun MiniPlayer(
     onQueue: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val scope = rememberCoroutineScope()
+    val playMode by PlayerManager.playMode.collectAsStateWithLifecycle()
+    val queue by PlayerManager.queue.collectAsStateWithLifecycle()
+    val currentIndex by PlayerManager.currentIndex.collectAsStateWithLifecycle()
+    val tracker = remember { VelocityTracker() }
+
+    // 在队列两头做阻尼：顺序播放时第一首不能再往前、最后一首不能再往后
+    val canNext = queue.isNotEmpty() && currentIndex >= 0 &&
+            (playMode != PlayMode.SEQUENTIAL || currentIndex < queue.lastIndex)
+    val canPrev = queue.isNotEmpty() &&
+            (playMode != PlayMode.SEQUENTIAL || currentIndex > 0)
+
+    var dragPx by remember { mutableFloatStateOf(0f) }
+    var slotW by remember { mutableFloatStateOf(0f) }
+    var swapJob by remember { mutableStateOf<Job?>(null) }
+
+    fun width() = slotW.coerceAtLeast(1f)
+
+    /** 当前歌曲指纹：切歌是否真的发生了，用它判断，避免把旧标题又滑回来 */
+    fun currentKeyNow(): String {
+        val q = PlayerManager.queue.value
+        val s = q.getOrNull(PlayerManager.currentIndex.value) ?: return ""
+        return "${s.id}|${s.title}|${s.artist}"
+    }
+
+    fun animateDragTo(target: Float, spec: AnimationSpec<Float>) {
+        swapJob?.cancel()
+        swapJob = scope.launch {
+            animate(dragPx, target, animationSpec = spec) { value, _ -> dragPx = value }
+        }
+    }
+
+    fun settleBack() {
+        animateDragTo(0f, spring(dampingRatio = 0.74f, stiffness = 620f, visibilityThreshold = 0.4f))
+    }
+
+    /** dir = -1 切下一首（手指左滑），+1 切上一首（手指右滑） */
+    fun commit(dir: Int) {
+        swapJob?.cancel()
+        swapJob = scope.launch {
+            val w = width()
+            // 1) 先把旧文字彻底推出文本区（手指停下时往往只滑到一半）
+            animate(dragPx, dir * w, animationSpec = tween(MINI_SWIPE_EXIT_MS, easing = LinearOutSlowInEasing)) { v, _ ->
+                dragPx = v
+            }
+            // 2) 切歌：音频立刻走，视觉等新歌信息到位
+            val oldKey = currentKeyNow()
+            val switched = if (dir < 0) PlayerManager.nextTrack() else PlayerManager.prevTrack()
+            if (!switched) {
+                // 队列到头（并发情况下的兜底）：原样滑回来
+                animate(dragPx, 0f, animationSpec = tween(MINI_SWIPE_ENTER_MS, easing = FastOutSlowInEasing)) { v, _ ->
+                    dragPx = v
+                }
+                return@launch
+            }
+            // 3) 等新歌的标题/歌手到位（最多 1.2s），期间文本区保持空白，不会闪回旧内容
+            withTimeoutOrNull(1200) {
+                while (currentKeyNow() == oldKey) delay(16)
+            }
+            // 4) 从同侧滑入：新文字先被裁掉一小截，再弹簧拉正
+            dragPx = dir * w * MINI_SWIPE_ENTER_FRACTION
+            animate(dragPx, 0f, animationSpec = tween(MINI_SWIPE_ENTER_MS, easing = FastOutSlowInEasing)) { v, _ ->
+                dragPx = v
+            }
+        }
+    }
+
     Surface(modifier = modifier, color = MaterialTheme.colorScheme.surface) {
         Row(
-            Modifier.fillMaxWidth().height(MINI_PLAYER_HEIGHT).padding(horizontal = 12.dp).clickable(onClick = onClick),
+            Modifier.fillMaxWidth().height(MINI_PLAYER_HEIGHT)
+                .pointerInput(canNext, canPrev) {
+                    detectHorizontalDragGestures(
+                        onDragStart = {
+                            swapJob?.cancel()
+                            swapJob = null
+                            tracker.resetTracking()
+                        },
+                        onHorizontalDrag = { change, delta ->
+                            change.consume()
+                            tracker.addPosition(change.uptimeMillis, change.position)
+                            val w = width()
+                            var next = dragPx + delta
+                            // 该方向不能切歌 → 阻尼到很小一段，松手必回弹
+                            if (next < 0f && !canNext) next = next.coerceAtLeast(-w * MINI_SWIPE_EDGE_LIMIT)
+                            if (next > 0f && !canPrev) next = next.coerceAtMost(w * MINI_SWIPE_EDGE_LIMIT)
+                            dragPx = next.coerceIn(-w * 1.2f, w * 1.2f)
+                        },
+                        onDragEnd = {
+                            val w = width()
+                            val vx = runCatching { tracker.calculateVelocity().x }.getOrDefault(0f)
+                            val passed = w * MINI_SWIPE_COMMIT_FRACTION
+                            val flung = abs(vx) >= MINI_SWIPE_FLING_VELOCITY && abs(dragPx) > w * 0.04f
+                            when {
+                                dragPx < 0f && canNext && (dragPx <= -passed || (flung && vx < 0f)) -> commit(-1)
+                                dragPx > 0f && canPrev && (dragPx >= passed || (flung && vx > 0f)) -> commit(1)
+                                else -> settleBack()
+                            }
+                        },
+                        onDragCancel = { settleBack() }
+                    )
+                }
+                .padding(horizontal = 12.dp)
+                .clickable(onClick = onClick),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            AsyncImage(
-                model = song?.let {
-                    if (it.coverId.isNotEmpty()) com.lianglei.nasmusic.data.FnApi.coverUrl(it.coverId)
-                    else "content://media/external/audio/albumart/${it.albumId}"
-                },
-                contentDescription = null,
-                modifier = Modifier.size(40.dp).clip(RoundedCornerShape(6.dp))
-            )
+            MiniPlayerCover(song = song)
             Spacer(Modifier.width(12.dp))
-            Column(Modifier.weight(1f)) {
-                Text(song?.title ?: stringResource(R.string.not_playing), fontWeight = FontWeight.SemiBold, maxLines = 1, fontSize = 14.sp)
-                Text(song?.artist ?: "—", color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, fontSize = 12.sp)
+            Box(
+                Modifier.weight(1f).fillMaxHeight().clipToBounds()
+                    .onSizeChanged { slotW = it.width.toFloat() }
+            ) {
+                Column(
+                    Modifier.fillMaxWidth().align(Alignment.CenterStart)
+                        .graphicsLayer { translationX = dragPx }
+                ) {
+                    Text(
+                        song?.title ?: stringResource(R.string.not_playing),
+                        fontWeight = FontWeight.SemiBold, maxLines = 1,
+                        overflow = TextOverflow.Ellipsis, fontSize = 14.sp
+                    )
+                    Text(
+                        song?.artist ?: "—",
+                        color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1,
+                        overflow = TextOverflow.Ellipsis, fontSize = 12.sp
+                    )
+                }
+                // 方向提示：和手指同向移动，但走得更快，拖到切歌阈值时正好停在文本区中间。
+                // 两个 Text 常驻，只改 alpha —— 拖动过程中不触发重组。
+                Text(
+                    stringResource(R.string.mini_swipe_next),
+                    fontSize = 13.sp, maxLines = 1,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.align(Alignment.CenterStart).graphicsLayer {
+                        val d = dragPx
+                        val w = if (slotW <= 0f) 1f else slotW
+                        translationX = MINI_SWIPE_HINT_LEAD * d + w * MINI_SWIPE_HINT_START
+                        alpha = if (d < 0f) (abs(d) / (w * 0.12f)).coerceIn(0f, 1f) else 0f
+                    }
+                )
+                Text(
+                    stringResource(R.string.mini_swipe_prev),
+                    fontSize = 13.sp, maxLines = 1,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.align(Alignment.CenterStart).graphicsLayer {
+                        val d = dragPx
+                        val w = if (slotW <= 0f) 1f else slotW
+                        translationX = MINI_SWIPE_HINT_LEAD * d - w * MINI_SWIPE_HINT_START
+                        alpha = if (d > 0f) (abs(d) / (w * 0.12f)).coerceIn(0f, 1f) else 0f
+                    }
+                )
             }
             if (buffering) {
                 CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
@@ -784,6 +960,58 @@ private fun MiniPlayer(
             IconButton(onClick = onQueue) { Icon(Icons.Filled.QueueMusic, null) }
         }
     }
+}
+
+/**
+ * 播放条封面：换歌时原地交叉溶解（旧图压在底下，新图 0 → 1 淡入），
+ * 和录屏里一样不位移、不缩放，避免低分辨率封面被拉变形。
+ */
+@Composable
+private fun MiniPlayerCover(song: Song?) {
+    val key = song?.let { "${it.id}|${it.coverId}|${it.albumId}" } ?: ""
+    var shownKey by remember { mutableStateOf(key) }
+    var shown by remember { mutableStateOf(song) }
+    var previous by remember { mutableStateOf<Song?>(null) }
+    val fade = remember { Animatable(1f) }
+
+    LaunchedEffect(key) {
+        if (key == shownKey) {
+            if (shown == null && song != null) shown = song
+            return@LaunchedEffect
+        }
+        if (key.isEmpty()) {
+            previous = null
+            shown = null
+            shownKey = ""
+            return@LaunchedEffect
+        }
+        previous = shown
+        shown = song
+        shownKey = key
+        fade.snapTo(0f)
+        fade.animateTo(1f, tween(MINI_SWIPE_COVER_FADE_MS))
+        previous = null
+    }
+
+    Box(Modifier.size(40.dp).clip(RoundedCornerShape(6.dp))) {
+        previous?.let { MiniPlayerCoverImage(it) }
+        Box(Modifier.fillMaxSize().graphicsLayer { alpha = fade.value }) {
+            MiniPlayerCoverImage(shown)
+        }
+    }
+}
+
+@Composable
+private fun MiniPlayerCoverImage(song: Song?) {
+    AsyncImage(
+        model = song?.let {
+            if (it.coverId.isNotEmpty()) com.lianglei.nasmusic.data.FnApi.coverUrl(it.coverId)
+            else "content://media/external/audio/albumart/${it.albumId}"
+        },
+        contentDescription = null,
+        contentScale = ContentScale.Crop,
+        modifier = Modifier.fillMaxSize()
+    )
 }
 
 /**
