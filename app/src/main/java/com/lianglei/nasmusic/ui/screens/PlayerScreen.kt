@@ -69,6 +69,7 @@ import coil.compose.AsyncImagePainter
 import coil.compose.rememberAsyncImagePainter
 import androidx.compose.foundation.Image
 import androidx.compose.ui.graphics.painter.Painter
+import androidx.compose.ui.graphics.TransformOrigin
 import coil.imageLoader
 import coil.request.ImageRequest
 import com.lianglei.nasmusic.data.Song
@@ -88,6 +89,7 @@ import android.os.SystemClock
 import android.widget.Toast
 import com.lianglei.nasmusic.player.PlayMode
 import com.lianglei.nasmusic.player.PlayerManager
+import com.lianglei.nasmusic.ui.PlayerPage
 import com.lianglei.nasmusic.ui.isWideLayout
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
@@ -99,6 +101,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
 import kotlin.math.cos
+import kotlin.math.min
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
 import kotlin.math.sin
@@ -383,6 +386,11 @@ fun PlayerScreen(
     // v1.5.63：播放页改回首页同窗口浮层，收起动作交给浮层自己（传 null 时退回系统返回键，
     // 独立 Activity 入口仍然可用）
     onClose: (() -> Unit)? = null,
+    // v1.5.64：浮层跟手拖动的进度（0=收起，1=铺满）与"是否按进度变形"的混合系数。
+    // 两个都是 lambda：只在 graphicsLayer 的绘制阶段读，拖动过程不触发重组。
+    // 默认值让独立 Activity 入口 / 预览保持"完全展开、无变形"的静态行为。
+    openProgress: () -> Float = { 1f },
+    contentMix: () -> Float = { 0f },
 ) {
     val queue by PlayerManager.queue.collectAsStateWithLifecycle()
     val idx by PlayerManager.currentIndex.collectAsStateWithLifecycle()
@@ -848,10 +856,43 @@ fun PlayerScreen(
                 },
             )
         } else {
-        Column(Modifier.fillMaxSize().systemBarsPadding().padding(start = 24.dp, end = 24.dp, top = 8.dp)) {
+        // v1.5.64：整块内容（不含背景烟雾层）在跟手拖动时绕 (0.16W, 顶边) 缩放——
+        // 录屏逐帧反解：面板本身不缩放，缩的只有内容，且横向压缩原点偏左（x≈0.16W）。
+        // 点按弹出走 contentMix=0 → 恒等变换，与 v1.5.63 的点按手感一致。
+        val contentScaleMod = Modifier.graphicsLayer {
+            val mix = contentMix()
+            if (mix <= 0.001f) {
+                scaleX = 1f
+                scaleY = 1f
+                translationY = 0f
+            } else {
+                val p = openProgress().coerceIn(0f, 1f)
+                val s = 1f + (PlayerPage.contentScaleOf(p) - 1f) * mix
+                scaleX = s
+                scaleY = s
+                transformOrigin = TransformOrigin(0.16f, 0f)
+                // 内容原点比面板顶边高约 3.7% 屏高（录屏 f430/f275 两帧都是这个偏移），p>0.65 后归零
+                translationY = -0.037f * size.height * min(1f, (1f - p) / 0.35f) * mix
+            }
+        }
+        // 非封面内容（标题/进度/控制）随进度淡出，封面保持不透明：录屏 f430（p=0.40）里只剩封面还亮着
+        val textAlphaMod = Modifier.graphicsLayer {
+            val mix = contentMix()
+            alpha = if (mix <= 0.001f) 1f
+            else 1f - (1f - PlayerPage.contentAlpha(openProgress())) * mix
+        }
+        Column(
+            // graphicsLayer 在 padding 之前：图层矩形 = 整屏，缩放原点才是"面板左上角"（与录屏量测一致）
+            Modifier.fillMaxSize().then(contentScaleMod)
+                .systemBarsPadding()
+                .padding(start = 24.dp, end = 24.dp, top = 8.dp)
+        ) {
             // 顶部信息栏：标题（静态单行省略，避免跑马灯裁剪错乱）+ 歌手 + 投屏图标
             // heightIn(min)：标题/歌手换歌时若某行渲染高度微变，也不会把下方封面与控制条整体带偏
-            Row(Modifier.fillMaxWidth().heightIn(min = 56.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                Modifier.fillMaxWidth().heightIn(min = 56.dp).then(textAlphaMod),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 Column(Modifier.weight(1f)) {
                     Text(
                         song?.title ?: "—",
@@ -993,6 +1034,8 @@ fun PlayerScreen(
             }
             Spacer(Modifier.height(8.dp))
 
+            // 进度条 + 播放三键 + 底部操作行：跟手收起时一起淡出（封面留到最后）
+            Column(Modifier.fillMaxWidth().then(textAlphaMod)) {
             // Progress bar（独立组件：内部 collect pos/dur → 每 500ms 只重组进度条局部）
             PlayerProgressRow()
             Spacer(Modifier.height(8.dp))
@@ -1015,6 +1058,7 @@ fun PlayerScreen(
                 onOpenQueue = onOpenQueue,
                 onMore = { showTrackInfo = true },
             )
+            }
             Spacer(Modifier.height(8.dp))
         }
         } // v1.5.58：平板横屏分支结束；以上为原手机单栏布局（内容未改动）

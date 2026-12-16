@@ -52,12 +52,17 @@ import kotlin.math.pow
  * 性能：整页只合成一次，动画和拖动只改 graphicsLayer 的 translationY / scale（RenderNode 层变换），
  * 手势过程不重组、不重新布局；烟雾背景与歌词仍各自局部更新。
  *
- * 动效参数来自对 Salt Player 录屏的逐帧量测（720×1568 / 30fps）：
- *  - 点按弹出：纯平移，不缩放不淡入，560ms 指数软着陆（前 37% 时间走完 93% 行程，
- *    剩 112px 时每帧位移衰减比稳定在 ~0.65）；
- *  - 手指拖动：页面是"卡片"，缩放绕自身顶边（transformOrigin y=0，实测页面顶边 = (1-p)·屏高），
- *    缩放 s(p) 由 p 反解：p=0.24→0.36、0.41→0.60、0.54→0.76、0.62→0.84、0.75→0.94、0.92→1.0；
- *  - 收起：同样按 p 缩回去，最后缩到底部播放条那么大（录屏末尾就是缩成一条播放条）。
+ * 动效参数来自对 Salt Player 录屏（Screen_Recording_20261216_114001，720×1568 / 30fps / 524 帧）的
+ * 逐帧量测。v1.5.64 按量测结果重做了模型——v1.5.63 的"整页缩放 + 圆角 + 黑幕"与录屏不符，是
+ * 用户反馈"跟手动画差太多"的主因：
+ *  - 点按弹出：纯平移，不缩放不淡入，560ms 指数软着陆（前 37% 时间走完 93% 行程）；
+ *  - 手指拖动：**面板本身不缩放、不圆角、满宽到边**（f430 行剖面实测 x=5 与 x=715 在面板内
+ *    同一亮度、顶边是一条横贯全宽直线），只用 translationY = (1-p)·屏高 跟手，1:1；
+ *  - 缩放的只有**面板内容**：s = 1 - (1-p)^1.8，绕 (0.16·W, 顶边) 缩放（固定原点 x≈115/720
+ *    能同时复现 f430 与 f275 的封面左右边，用中心原点会偏 40~150px）；
+ *  - **没有遮罩**：拖动全程露出首页的亮度比 0.997~0.998，点按弹出也只在 0.949（面板投影过境那一帧）；
+ *  - 非封面内容（标题/进度/控制）随 p 淡出，封面始终不透明（f430 p=0.40 时只剩封面还亮着）；
+ *  - 收起尾段面板整体淡出（f476 还有面板、f478 检测不到），视觉上是"化进底部播放条"。
  */
 internal object PlayerPage {
 
@@ -65,7 +70,7 @@ internal object PlayerPage {
     var progress by mutableFloatStateOf(0f)
         private set
 
-    /** 1 = 按进度缩放（拖动的"卡片"手感）；0 = 纯平移（点按弹出，录屏里点按不缩放） */
+    /** 1 = 按进度缩放内容层（拖动的手感）；0 = 纯平移（点按弹出，录屏里点按不缩放） */
     var scaleMix by mutableFloatStateOf(0f)
         private set
 
@@ -94,8 +99,6 @@ internal object PlayerPage {
 
     private const val OPEN_MS = 560
     private const val CLOSE_MS = 220
-    /** 首页压暗强度（录屏实测弹出时露出的那一截首页约 48%） */
-    private const val SCRIM = 0.5f
     /** 录屏反解的软着陆曲线：controlX1=0.14 Y1=1.0 X2=0.30 Y2=1.0 */
     private val OPEN_EASING = CubicBezierEasing(0.14f, 1f, 0.30f, 1f)
 
@@ -208,16 +211,22 @@ internal object PlayerPage {
     }
 
     /**
-     * 卡片缩放：p 越小缩得越小。系数由录屏逐帧反解（页面顶边固定 = (1-p)·屏高 时，
-     * 量出的缩放正好落在这条曲线上，最大偏差 <0.03）。
+     * 内容层缩放：**只缩内容、不缩面板**。系数由录屏逐帧反解：
+     * 面板顶边 = (1-p)·屏高（不缩放），此时量出的内容缩放正好落在 s = 1-(1-p)^1.8
+     * （p=0.21→0.31、0.30→0.46、0.47→0.68、0.62→0.84、0.79→0.95、1.0→1.0，
+     *  open/close 两段互相吻合，偏差 ≤0.015）。
      */
-    fun scaleOf(p: Float): Float {
+    fun contentScaleOf(p: Float): Float {
         if (p >= 1f) return 1f
-        val t = (1f - p) / 0.465f
-        return (1f - 0.24f * t.pow(2.2f)).coerceIn(0.3f, 1f)
+        if (p <= 0f) return 0f
+        return (1f - (1f - p).pow(1.8f)).coerceIn(0f, 1f)
     }
 
-    fun scrimAlpha(): Float = SCRIM * progress
+    /** 收起尾段（p < 0.14）面板整体淡出，视觉上化进底部播放条；录屏 f476→f478 面板直接不见 */
+    fun tailAlpha(p: Float): Float = ((p - 0.02f) / 0.12f).coerceIn(0f, 1f)
+
+    /** 非封面内容（标题/进度/控制）随进度淡出：录屏实测 p≥0.90 满亮、0.70≈0.33、0.62 已看不见 */
+    fun contentAlpha(p: Float): Float = ((p - 0.60f) / 0.30f).coerceIn(0f, 1f)
 }
 
 /**
@@ -257,18 +266,19 @@ internal fun PlayerPageOverlay() {
     val onClosePage = remember { { PlayerPage.close() } }
 
     Box(Modifier.fillMaxSize()) {
-        // 1) 首页压暗层：跟着进度压暗；点空白处收起。
-        //    只有真正开始出现（progress > 0）才铺，否则 prewarm 阶段会把播放条的点击吃掉。
+        // 1) 触摸拦截层：不再压暗（录屏里首页全程不暗），只负责挡住穿透到首页列表的点击。
+        //    必须只在真正开始时铺（progress > 0），否则 prewarm 阶段会把播放条的点击吃掉。
         if (PlayerPage.blocking) {
             Box(
                 Modifier
                     .fillMaxSize()
-                    .drawBehind { drawRect(Color.Black, alpha = PlayerPage.scrimAlpha()) }
-                    .pointerInput(Unit) { detectTapGestures { PlayerPage.close() } }
+                    .pointerInput(Unit) { detectTapGestures { /* 吞掉，不主动收起 */ } }
             )
         }
 
-        // 2) 播放页本体：只做图层变换
+        // 2) 播放页本体：**只做平移**（面板不缩放、不圆角、满宽到边，和录屏一致）。
+        //    clip 在图层本地坐标里裁（先裁后平移），所以面板顶边是一条干净的横线，
+        //    内容层超出顶边的那一小截（-58px 漂移）也正好被裁掉。
         Box(
             Modifier
                 .fillMaxSize()
@@ -276,14 +286,8 @@ internal fun PlayerPageOverlay() {
                 .graphicsLayer {
                     val p = PlayerPage.progress
                     translationY = (1f - p) * size.height
-                    val s = 1f + (PlayerPage.scaleOf(p) - 1f) * PlayerPage.scaleMix
-                    scaleX = s
-                    scaleY = s
-                    transformOrigin = TransformOrigin(0.5f, 0f)
-                    // 卡片态才要圆角，铺满时是直角
-                    val r = 26f * (1f - p)
-                    clip = r > 0.5f
-                    if (r > 0.5f) shape = RoundedCornerShape(r.dp)
+                    clip = true
+                    alpha = PlayerPage.tailAlpha(p)
                 }
                 .pointerInput(Unit) {
                     // 页面上往下拖 = 收起（歌词列表、进度条的拖动会被子节点消费掉，不会走到这里）
@@ -324,6 +328,9 @@ internal fun PlayerPageOverlay() {
                 onClose = onClosePage,
                 // prewarm 阶段（还看不见）先把烟雾帧循环停掉，别让它在后台空转
                 backgroundRunning = PlayerPage.blocking,
+                // 内容层的缩放/淡出读这两个 lambda（在绘制阶段读，跟手不触发重组）
+                openProgress = { PlayerPage.progress },
+                contentMix = { PlayerPage.scaleMix },
             )
 
             // 3) 队列页浮层（迁移自 PlayerActivity，280ms 滑入）
