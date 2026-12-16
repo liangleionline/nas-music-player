@@ -395,8 +395,7 @@ fun PlayerScreen(
     // 标题行和封面（那两样由 MorphPlayerHost 画在上面长大），内容从 morphTopInset 开始往下铺；
     // 歌词这类重内容等容器长大到能容下它们（p>0.5）再组合，拖动时不白算布局。
     morphMode: Boolean = false,
-    morphTopInset: Dp = 0.dp,
-    morphLyricsOn: Boolean = true,
+    morphControlsOn: Boolean = true,
 ) {
     val queue by PlayerManager.queue.collectAsStateWithLifecycle()
     val idx by PlayerManager.currentIndex.collectAsStateWithLifecycle()
@@ -869,53 +868,6 @@ fun PlayerScreen(
                             ?.onBackPressedDispatcher?.onBackPressed()
                 },
             )
-        } else if (morphMode) {
-            // v1.5.66（分支）：封面与标题由 MorphPlayerHost 画在上面，这里只铺封面下方的内容。
-            // 进度条 / 播放三键 / 底部操作行固定在容器底部（= 屏幕底部），容器长大时它们不移动、只淡入；
-            // 歌词区占封面与控件之间的剩余高度，同理。
-            Column(
-                Modifier.fillMaxSize()
-                    .systemBarsPadding()
-                    .padding(start = 24.dp, end = 24.dp, top = morphTopInset)
-            ) {
-                Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
-                    if (morphLyricsOn) {
-                        LyricPanelContent(
-                            lrcLines = lrcLines,
-                            lyricSource = lyricSource,
-                            candidates = candidates,
-                            selectedKey = selectedSourceKey,
-                            onlineLoading = onlineLoading,
-                            lyricsLoading = lyricsLoading,
-                            onSelectSource = onSelectSource,
-                            onRefreshOnline = refreshOnlineSources,
-                        )
-                    }
-                }
-                Spacer(Modifier.height(8.dp))
-                val morphTextAlpha = Modifier.graphicsLayer {
-                    alpha = PlayerPage.contentAlpha(openProgress())
-                }
-                Column(Modifier.fillMaxWidth().then(morphTextAlpha)) {
-                    PlayerProgressRow()
-                    Spacer(Modifier.height(8.dp))
-                    PlayerControlsRow()
-                    Spacer(Modifier.height(12.dp))
-                    PlayerActionRow(
-                        playMode = playMode,
-                        sleepUntil = sleepUntil,
-                        remainingSec = remainingSec,
-                        onSleepClick = {
-                            if (sleepUntil > 0L) { sleepUntil = 0L; remainingSec = 0 }
-                            else { sleepH = 0; sleepM = 0; showSleepDialog = true }
-                        },
-                        onEqualizer = { openSystemEqualizer() },
-                        onOpenQueue = onOpenQueue,
-                        onMore = { showTrackInfo = true },
-                    )
-                }
-                Spacer(Modifier.height(8.dp))
-            }
         } else {
         // v1.5.64：整块内容（不含背景烟雾层）在跟手拖动时绕 (0.16W, 顶边) 缩放——
         // 录屏逐帧反解：面板本身不缩放，缩的只有内容，且横向压缩原点偏左（x≈0.16W）。
@@ -965,29 +917,38 @@ fun PlayerScreen(
                 Modifier.fillMaxWidth().heightIn(min = 56.dp).then(textAlphaMod),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        song?.title ?: "—",
-                        color = Color.White,
-                        fontSize = 20.sp,
-                        fontWeight = FontWeight.Medium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        song?.artist ?: "",
-                        color = Color.White.copy(alpha = 0.6f),
-                        fontSize = 13.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                if (morphMode) {
+                    // v1.5.66：标题/歌手由 MorphPlayerHost 画（同一个节点从小字长到大字），
+                    // 这里只占住同样的宽度，排版一点都不动
+                    Box(Modifier.weight(1f))
+                } else {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            song?.title ?: "—",
+                            color = Color.White,
+                            fontSize = 20.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            song?.artist ?: "",
+                            color = Color.White.copy(alpha = 0.6f),
+                            fontSize = 13.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
                 }
                 Spacer(Modifier.width(12.dp))
                 Icon(
                     Icons.Filled.Cast, null,
                     tint = Color.White.copy(alpha = 0.8f),
-                    modifier = Modifier.size(26.dp)
+                    modifier = Modifier.size(26.dp).graphicsLayer {
+                        // 播放条状态没有这个图标，随页面内容一起淡入
+                        if (morphMode) alpha = PlayerPage.contentAlpha(openProgress())
+                    }
                 )
             }
             Spacer(Modifier.height(8.dp))
@@ -1017,12 +978,19 @@ fun PlayerScreen(
                 Modifier.fillMaxWidth().weight(1f)
                     .onSizeChanged { panelWidth = it.width }
                     .pointerInput(Unit) {
+                        // morph 模式下这层手势只在播放页完全展开后才接管，
+                        // 否则往上拉播放条的时候横向滑动会被它悄悄吃掉
+                        var pagerActive = false
                         detectHorizontalDragGestures(
                             onDragStart = {
-                                scope.launch(Dispatchers.Main.immediate) { slide.stop() }
-                                dragStart = slide.value
+                                pagerActive = !morphMode || openProgress() >= 0.98f
+                                if (pagerActive) {
+                                    scope.launch(Dispatchers.Main.immediate) { slide.stop() }
+                                    dragStart = slide.value
+                                }
                             },
                             onHorizontalDrag = { change, dragAmount ->
+                                if (!pagerActive) return@detectHorizontalDragGestures
                                 change.consume()
                                 if (panelWidth > 0) {
                                     val lim = -panelWidth.toFloat() - edgePx
@@ -1038,6 +1006,7 @@ fun PlayerScreen(
                                 }
                             },
                             onDragEnd = {
+                                if (!pagerActive) return@detectHorizontalDragGestures
                                 scope.launch(Dispatchers.Main.immediate) {
                                     val limit = -panelWidth.toFloat() - edgePx
                                     val delta = slide.value - dragStart // 净位移：向左<0，向右>0
@@ -1053,6 +1022,7 @@ fun PlayerScreen(
                                 }
                             },
                             onDragCancel = {
+                                if (!pagerActive) return@detectHorizontalDragGestures
                                 scope.launch(Dispatchers.Main.immediate) {
                                     val limit = -panelWidth.toFloat() - edgePx
                                     val delta = slide.value - dragStart
@@ -1077,13 +1047,25 @@ fun PlayerScreen(
                 var lastCoverPainter by remember { mutableStateOf<Painter?>(null) }
                 val coverLoaded = coverPainter.state is AsyncImagePainter.State.Success
                 if (coverLoaded) lastCoverPainter = coverPainter
-                Image(
-                    painter = if (coverLoaded) coverPainter else (lastCoverPainter ?: coverPainter),
-                    contentDescription = null,
-                    modifier = Modifier.fillMaxWidth().aspectRatio(1f)
-                        .graphicsLayer { translationX = slide.value }
-                        .clip(RoundedCornerShape(12.dp))
-                )
+                if (morphMode) {
+                    // v1.5.66：封面由 MorphPlayerHost 画（同一张图从小方图长大），这里只占同样的位置，
+                    // 顺便把左右滑动的位移报出去，外面那张封面才会跟着滑走、歌词从右边进来
+                    Box(
+                        Modifier.fillMaxWidth().aspectRatio(1f)
+                            .graphicsLayer {
+                                translationX = slide.value
+                                PlayerPage.coverSlidePx = slide.value
+                            }
+                    )
+                } else {
+                    Image(
+                        painter = if (coverLoaded) coverPainter else (lastCoverPainter ?: coverPainter),
+                        contentDescription = null,
+                        modifier = Modifier.fillMaxWidth().aspectRatio(1f)
+                            .graphicsLayer { translationX = slide.value }
+                            .clip(RoundedCornerShape(12.dp))
+                    )
+                }
                 // 歌词面板：初始在右侧一屏外（slide+panelWidth+edgePx），滑到位后正好占据原位；透明背景，直接叠在渐变上
                 Box(
                     Modifier.fillMaxWidth().fillMaxHeight()
@@ -1107,7 +1089,13 @@ fun PlayerScreen(
             Spacer(Modifier.height(8.dp))
 
             // 进度条 + 播放三键 + 底部操作行：跟手收起时一起淡出（封面留到最后）
-            Column(Modifier.fillMaxWidth().then(textAlphaMod)) {
+            // morph 模式下容器还很矮时，这排控件正好压在播放条上（看不见但会吃掉触摸），
+            // 所以等容器长过 42% 再组合进来；高度顺手报出去，封面在页面里的位置要按它算
+            if (!morphMode || morphControlsOn) {
+            Column(
+                Modifier.fillMaxWidth().then(textAlphaMod)
+                    .onSizeChanged { PlayerPage.pageBottomBlockPx = it.height.toFloat() }
+            ) {
             // Progress bar（独立组件：内部 collect pos/dur → 每 500ms 只重组进度条局部）
             PlayerProgressRow()
             Spacer(Modifier.height(8.dp))
@@ -1130,6 +1118,7 @@ fun PlayerScreen(
                 onOpenQueue = onOpenQueue,
                 onMore = { showTrackInfo = true },
             )
+            }
             }
             Spacer(Modifier.height(8.dp))
         }

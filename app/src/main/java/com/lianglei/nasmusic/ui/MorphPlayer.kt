@@ -6,6 +6,7 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearOutSlowInEasing
 import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
@@ -19,11 +20,12 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.QueueMusic
@@ -48,12 +50,11 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.layout
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -61,7 +62,6 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowInsetsControllerCompat
@@ -69,8 +69,8 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.AsyncImage
 import com.lianglei.nasmusic.R
 import com.lianglei.nasmusic.data.FnApi
-import com.lianglei.nasmusic.player.PlayMode
 import com.lianglei.nasmusic.data.Song
+import com.lianglei.nasmusic.player.PlayMode
 import com.lianglei.nasmusic.player.PlayerManager
 import com.lianglei.nasmusic.ui.screens.PlayerScreen
 import com.lianglei.nasmusic.ui.screens.QueueScreen
@@ -79,38 +79,49 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
  * v1.5.66（分支 feature/morph-player）：**播放条与播放页是同一个控件**。
  *
- * 前几版是"两个东西 + 一段变换"：播放条在首页画一份、播放页是另一个整屏浮层，再用
- * translationY / scale 把它"变"成播放条的样子。曲线再准，用户看到的仍是两次布局、
- * 两个封面在交班，所以总有切换感。
+ * 以前是"两个东西 + 一段变换"：首页画一份播放条、播放页是另一个整屏浮层，再用 translationY /
+ * scale 把它"变"成播放条的样子。曲线再准，看到的仍是两次布局、两个封面在交班。
  *
  * 这一版只留一个容器：
  *  - 容器底边钉在屏幕底部，高度 = lerp(56dp, 屏高, p)，p 由手指拖动或点按动画驱动；
- *  - 容器里只画**一张封面**，x / y / 边长直接由 p 插值（播放条 40dp → 页面整块方图）；
- *  - 标题、歌手也是同一份节点，位置从"封面右边"连续挪到"封面下边"，字号 14sp → 20sp；
- *  - 歌词、进度条、播放三键、底部操作行全都是播放页自己的节点，铺在封面下方，
- *    容器长到能容下它们时才露出来（p>0.5），位置从没换过。
- *
- * 拖动过程中没有任何东西"从下面盖上来"：是一个盒子在长大，里面的封面按同一节奏长大。
+ *  - 容器里只画**一张封面**和**一份标题**，几何全部由 p 插值：
+ *    封面 40dp（播放条左侧那个小图）→ 页面里那块整宽方图；
+ *    标题从"封面右边 14sp"长到"页面顶部 20sp"；
+ *  - 播放页自己的排版一个字都没动（PlayerScreen 原样）：顶部标题行、中间封面/歌词、
+ *    下面进度条三键与操作行。这里只是把它的封面和标题藏起来换成上面那两个跟手的节点，
+ *    所以歌词还在右边、左滑封面才出来。
  */
 internal object MorphSpec {
     val BarHeight = 56.dp
-    val BarCover = 40.dp
     val BarPad = 12.dp
+    val BarCover = 40.dp
+    val BarGap = 12.dp
     val BarCoverRadius = 6.dp
+    /** 播放条右侧两个 48dp 按钮 */
+    val BarButtons = 96.dp
+
     val PagePad = 24.dp
-    val PageTopGap = 8.dp
+    val PageTopPad = 8.dp
+    /** 播放页顶部标题行的最小高度 */
+    val PageTitleRow = 56.dp
+    /** 播放页里的 8dp 间距（标题行→封面区、封面区→底部控件、底部控件→底） */
+    val PageRowGap = 8.dp
     val PageCoverRadius = 12.dp
-    /** 封面底部到歌词区顶部：标题 20sp + 4dp + 歌手 13sp + 上下间距 */
-    val TitleBlock = 82.dp
-    const val TitleBarSp = 14f
-    const val TitlePageSp = 20f
-    const val ArtistBarSp = 12f
-    const val ArtistPageSp = 13f
+    /** 顶部标题行右侧的投屏图标 + 12dp 间隔 */
+    val PageTitleRight = 38.dp
+    /** 播放页底部那排控件的高度估值（真实值由 PlayerScreen 量出来回填） */
+    val PageBottomFallback = 188.dp
+
+    const val BarTitleSp = 14f
+    const val PageTitleSp = 20f
+    const val BarArtistSp = 12f
+    const val PageArtistSp = 13f
 }
 
 // 播放条横滑切歌的节奏：与 HomeRoot 里的 MiniPlayer 完全一致（v1.5.60 按录屏调的）
@@ -140,28 +151,32 @@ internal fun MorphPlayerHost() {
     val cfg = LocalConfiguration.current
     val screenW = with(density) { cfg.screenWidthDp.dp.toPx() }
     val screenH = with(density) { cfg.screenHeightDp.dp.toPx() }
-    val oneDp = density.density
-    val barH = with(density) { MorphSpec.BarHeight.toPx() }
-    val barCover = with(density) { MorphSpec.BarCover.toPx() }
-    val barPad = with(density) { MorphSpec.BarPad.toPx() }
-    val pagePad = with(density) { MorphSpec.PagePad.toPx() }
-    val pageTopGap = with(density) { MorphSpec.PageTopGap.toPx() }
-    val titleBlockPx = with(density) { MorphSpec.TitleBlock.toPx() }
-    val statusTop = WindowInsets.statusBars.getTop(density).toFloat()
-    val pageCover = (screenW - pagePad * 2f).coerceAtLeast(1f)
-    val pageCoverTop = statusTop + pageTopGap
-    // 页面内容从"封面底部 + 标题块"开始；按最终几何算（比拖动中途的封面更大，不会叠上去）
-    val morphInset: Dp = with(density) {
-        ((pageCoverTop + pageCover + titleBlockPx) / density.density).dp
-    }
 
-    // 进度 = 手指位移 / 屏高，与录屏量测的 1:1 跟手一致
+    val barH = with(density) { MorphSpec.BarHeight.toPx() }
+    val barPad = with(density) { MorphSpec.BarPad.toPx() }
+    val barCover = with(density) { MorphSpec.BarCover.toPx() }
+    val barGap = with(density) { MorphSpec.BarGap.toPx() }
+    val barButtons = with(density) { MorphSpec.BarButtons.toPx() }
+    val pagePad = with(density) { MorphSpec.PagePad.toPx() }
+    val pageTopPad = with(density) { MorphSpec.PageTopPad.toPx() }
+    val pageTitleRow = with(density) { MorphSpec.PageTitleRow.toPx() }
+    val pageRowGap = with(density) { MorphSpec.PageRowGap.toPx() }
+    val pageTitleRight = with(density) { MorphSpec.PageTitleRight.toPx() }
+    val statusTop = WindowInsets.statusBars.getTop(density).toFloat()
+    val navBottom = WindowInsets.navigationBars.getBottom(density).toFloat()
+    // 底部那排控件的真实高度：量到之前先用估值（只影响页面态封面的竖直位置，误差几 dp）
+    val bottomBlock = if (PlayerPage.pageBottomBlockPx > 0f) PlayerPage.pageBottomBlockPx
+    else with(density) { MorphSpec.PageBottomFallback.toPx() }
+    // 只给横滑切歌的位移距离用（真正的排版宽度在各自的 layout 里按父约束算）
+    val textSlotW = (screenW - (barPad + barCover + barGap) - barButtons - barPad).coerceAtLeast(1f)
+
     LaunchedEffect(screenH) { if (screenH > 0f) PlayerPage.heightPx = screenH }
 
     // 这些阈值只在跨越时翻转一次，拖动过程不触发重组
     val pageOn by remember { derivedStateOf { PlayerPage.visible || PlayerPage.progress > 0.02f } }
-    val lyricsOn by remember { derivedStateOf { PlayerPage.progress > 0.5f } }
-    val barButtonsOn by remember { derivedStateOf { PlayerPage.progress < 0.16f } }
+    // 底部控件只在这个进度之后才组合：薄薄一条时它正好压在播放条上（看不见却能吃到触摸）
+    val controlsOn by remember { derivedStateOf { PlayerPage.progress > 0.06f } }
+    val barButtonsOn by remember { derivedStateOf { PlayerPage.progress < 0.34f } }
     val blocking = PlayerPage.blocking
 
     val ctx = LocalContext.current
@@ -184,13 +199,10 @@ internal fun MorphPlayerHost() {
 
     val barColor = MaterialTheme.colorScheme.surface
     val onBar = MaterialTheme.colorScheme.onSurface
-    val titleColor = Color.White
-    val artistColor = Color.White.copy(alpha = 0.62f)
+    val onBarDim = MaterialTheme.colorScheme.onSurfaceVariant
 
     // 横滑切歌的跟手位移（只在 p≈0 时接管）
-    val swipeScope = rememberCoroutineScope()
     var dragPx by remember { mutableFloatStateOf(0f) }
-    var slotW by remember { mutableFloatStateOf(0f) }
     var swapJob by remember { mutableStateOf<Job?>(null) }
     var hintOn by remember { mutableStateOf(false) }
     val tracker = remember { VelocityTracker() }
@@ -207,8 +219,9 @@ internal fun MorphPlayerHost() {
 
     fun settleBack() {
         swapJob?.cancel()
-        swapJob = swipeScope.launch {
-            animate(dragPx, 0f, animationSpec = tween(SWIPE_ENTER_MS, easing = FastOutSlowInEasing)) { v, _ ->
+        swapJob = scope.launch {
+            // 回弹用弹簧，与 MiniPlayer 原实现一致（拖到一半松手的手感）
+            animate(dragPx, 0f, animationSpec = spring(dampingRatio = 0.74f, stiffness = 620f, visibilityThreshold = 0.4f)) { v, _ ->
                 dragPx = v
             }
             hintOn = false
@@ -217,8 +230,8 @@ internal fun MorphPlayerHost() {
 
     fun commit(dir: Int) {
         swapJob?.cancel()
-        swapJob = swipeScope.launch {
-            val w = slotW.coerceAtLeast(1f)
+        swapJob = scope.launch {
+            val w = textSlotW
             animate(dragPx, dir * w, animationSpec = tween(SWIPE_EXIT_MS, easing = LinearOutSlowInEasing)) { v, _ ->
                 dragPx = v
             }
@@ -256,7 +269,9 @@ internal fun MorphPlayerHost() {
                     val p = PlayerPage.progress.coerceIn(0f, 1f)
                     val w = c.maxWidth.coerceAtLeast(0)
                     val full = if (c.maxHeight == Constraints.Infinity) screenH.roundToInt() else c.maxHeight
-                    if (PlayerPage.heightPx <= 0f) PlayerPage.heightPx = full.toFloat()
+                    // 子节点要在整页坐标系里算目标位置，先把真实整页高度交出去
+                    PlayerPage.fullHeightPx = full.toFloat()
+                    PlayerPage.heightPx = full.toFloat()
                     val h = (barH + (full - barH) * p).roundToInt().coerceAtLeast(1)
                     val ph = measurable.measure(Constraints.fixed(w, h))
                     layout(w, h) { ph.place(0, 0) }
@@ -324,7 +339,7 @@ internal fun MorphPlayerHost() {
                             if (!started) return@detectHorizontalDragGestures
                             change.consume()
                             tracker.addPosition(change.uptimeMillis, change.position)
-                            val w = slotW.coerceAtLeast(1f)
+                            val w = textSlotW
                             var next = dragPx + delta
                             if (next < 0f && !canNext) next = next.coerceAtLeast(-w * SWIPE_EDGE_LIMIT)
                             if (next > 0f && !canPrev) next = next.coerceAtMost(w * SWIPE_EDGE_LIMIT)
@@ -332,7 +347,7 @@ internal fun MorphPlayerHost() {
                         },
                         onDragEnd = {
                             if (!started) return@detectHorizontalDragGestures
-                            val w = slotW.coerceAtLeast(1f)
+                            val w = textSlotW
                             val vx = runCatching { tracker.calculateVelocity().x }.getOrDefault(0f)
                             val passed = w * SWIPE_COMMIT_FRACTION
                             val flung = abs(vx) >= SWIPE_FLING_VELOCITY && abs(dragPx) > w * 0.04f
@@ -356,7 +371,7 @@ internal fun MorphPlayerHost() {
                     }
                 }
         ) {
-            // 2.1 播放页内容：歌词 / 进度条 / 播放三键 / 底部操作行（都是页面自己的节点）
+            // 2.1 播放页本身：排版与 main 完全一致，只是它的封面和标题由下面两个节点代替
             if (pageOn) {
                 PlayerScreen(
                     onOpenQueue = { PlayerPage.showQueue = true },
@@ -365,42 +380,55 @@ internal fun MorphPlayerHost() {
                     openProgress = { PlayerPage.progress },
                     contentMix = { 1f },   // 文字层按进度淡入；缩放被 morphMode 关掉
                     morphMode = true,
-                    morphTopInset = morphInset,
-                    morphLyricsOn = lyricsOn,
+                    morphControlsOn = controlsOn,
                 )
             }
 
-            // 2.2 唯一那张封面
+            // 2.2 唯一那张封面：播放条 40dp 小方图 → 页面里那块整宽方图
             MorphCover(
                 song = song,
                 barH = barH,
-                barCover = barCover,
                 barPad = barPad,
+                barCover = barCover,
                 pagePad = pagePad,
-                pageTop = pageCoverTop,
+                statusTop = statusTop,
+                pageTopPad = pageTopPad,
+                pageTitleRow = pageTitleRow,
+                pageRowGap = pageRowGap,
+                navBottom = navBottom,
+                bottomBlock = bottomBlock,
             )
 
-            // 2.3 标题 / 歌手
+            // 2.3 唯一那份标题 / 歌手：从"封面右边"长到"页面顶部"
             MorphTitle(
                 song = song,
                 barH = barH,
-                barCover = barCover,
                 barPad = barPad,
+                barCover = barCover,
+                barGap = barGap,
+                barButtons = barButtons,
                 pagePad = pagePad,
-                pageTop = pageCoverTop,
-                oneDp = oneDp,
-                titleColor = titleColor,
-                artistColor = artistColor,
+                pageTitleRight = pageTitleRight,
+                statusTop = statusTop,
+                pageTopPad = pageTopPad,
+                pageTitleRow = pageTitleRow,
+                hintW = textSlotW,
+                barTitleColor = onBar,
+                barArtistColor = onBarDim,
                 dragPx = dragPx,
-                onWidth = { slotW = it },
+                hintOn = hintOn,
             )
 
-            // 2.4 播放条右侧两个按钮：只在播放条状态存在
+            // 2.4 播放条右侧两个按钮：只在播放条状态存在，随面板洗色淡出
             if (barButtonsOn) {
                 Row(
-                    Modifier.align(Alignment.TopEnd).graphicsLayer {
-                        alpha = (1f - PlayerPage.bgAlphaOf(PlayerPage.progress.coerceIn(0f, 1f))).coerceIn(0f, 1f)
-                    },
+                    Modifier
+                        .align(Alignment.BottomEnd)
+                        .height(MorphSpec.BarHeight)
+                        .padding(end = MorphSpec.BarPad)
+                        .graphicsLayer {
+                            alpha = (1f - PlayerPage.bgAlphaOf(PlayerPage.progress.coerceIn(0f, 1f))).coerceIn(0f, 1f)
+                        },
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     if (buffering) {
@@ -420,29 +448,8 @@ internal fun MorphPlayerHost() {
                     }
                 }
             }
-
-            // 2.5 收起按钮：和页面内容一起淡入
-            if (pageOn) {
-                IconButton(
-                    onClick = { PlayerPage.close() },
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .layout { measurable, c ->
-                            val ph = measurable.measure(c)
-                            layout(ph.width, ph.height) {
-                                ph.place(0, (statusTop + pageTopGap).roundToInt())
-                            }
-                        }
-                        .graphicsLayer { alpha = PlayerPage.contentAlpha(PlayerPage.progress) }
-                ) {
-                    Icon(
-                        Icons.Filled.KeyboardArrowDown, contentDescription = null,
-                        tint = Color.White.copy(alpha = 0.92f)
-                    )
-                }
-            }
-
         }
+
         // 3) 队列页：整屏浮层（从播放条直接开队列时容器还很矮，塞在容器里会被裁掉）
         val queueSlide = remember { Animatable(1f) }
         LaunchedEffect(PlayerPage.showQueue) {
@@ -460,17 +467,22 @@ internal fun MorphPlayerHost() {
 }
 
 /**
- * 同一个封面节点：播放条 40dp 的小方图 → 页面整块方图。
- * x / y / 边长都在 layout 阶段读 progress（不重组），宽度取父约束，跟手只重排这一个节点。
+ * 同一个封面节点：播放条 40dp 的小方图 → 页面里那块整宽方图。
+ * 位置 / 边长都在 layout 里按 progress 插值（只重排，不重组）。
  */
 @Composable
 private fun MorphCover(
     song: Song?,
     barH: Float,
-    barCover: Float,
     barPad: Float,
+    barCover: Float,
     pagePad: Float,
-    pageTop: Float,
+    statusTop: Float,
+    pageTopPad: Float,
+    pageTitleRow: Float,
+    pageRowGap: Float,
+    navBottom: Float,
+    bottomBlock: Float,
 ) {
     // 换歌时原地交叉溶解（不位移、不缩放），与播放条原来的处理一致
     val key = song?.let { "${it.id}|${it.coverId}|${it.albumId}" } ?: ""
@@ -497,20 +509,30 @@ private fun MorphCover(
         if (it.coverId.isNotEmpty()) FnApi.coverUrl(it.coverId)
         else "content://media/external/audio/albumart/${it.albumId}"
     }
-    // 外层只负责摆放（自身高度只有播放条那么高，图是画到框外面的）；
-    // 圆角 + 裁切必须落在内层——内层的尺寸正好等于当前封面矩形
+    // 节点铺满整个容器，封面只是被摆到 (x,y)；圆角 + 裁切落在内层，
+    // 内层尺寸正好等于当前封面矩形，圆角不会跟着容器变形
     Box(
         Modifier.layout { measurable, c ->
             val e = PlayerPage.contentScaleOf(PlayerPage.progress.coerceIn(0f, 1f))
+            val h = c.maxHeight.toFloat()
             val w = c.maxWidth.toFloat()
-            val pageSide = (w - pagePad * 2f).coerceAtLeast(1f)
+            val full = if (PlayerPage.fullHeightPx > 0f) PlayerPage.fullHeightPx else h
+            // 页面态：封面居中在"标题行下 → 底部控件上"那块区域里（与 PlayerScreen 的排版一致）
+            val pagerTop = statusTop + pageTopPad + pageTitleRow + pageRowGap
+            val pagerBottom = (full - navBottom - pageRowGap - bottomBlock - pageRowGap)
+                .coerceAtLeast(pagerTop + 1f)
+            val pageSide = min((w - pagePad * 2f).coerceAtLeast(1f), pagerBottom - pagerTop)
+            val pageCx = w / 2f
+            val pageCy = (pagerTop + pagerBottom) / 2f
+            // 播放条态：贴在这块面的最下面一条（容器底边 = 屏幕底边）
+            val barX = barPad
+            val barY = h - barH + (barH - barCover) / 2f
             val side = barCover + (pageSide - barCover) * e
-            val x = barPad + (pagePad - barPad) * e
-            val barY = (barH - barCover) / 2f
-            val y = barY + (pageTop - barY) * e
+            val x = barX + (pageCx - side / 2f - barX) * e
+            val y = barY + (pageCy - side / 2f - barY) * e
             val px = side.roundToInt().coerceAtLeast(1)
             val ph = measurable.measure(Constraints.fixed(px, px))
-            layout(c.maxWidth, barH.roundToInt()) {
+            layout(w.roundToInt(), h.roundToInt()) {
                 ph.place(x.roundToInt(), y.roundToInt())
             }
         }
@@ -524,11 +546,13 @@ private fun MorphCover(
                         MorphSpec.BarCoverRadius + (MorphSpec.PageCoverRadius - MorphSpec.BarCoverRadius) * e
                     )
                     clip = true
+                    // 播放页里左滑封面时，外面这张封面跟着滑走（歌词从右边进来）
+                    translationX = PlayerPage.coverSlidePx
                 }
         ) {
-            modelOf(previous)?.let {
+            previous?.let {
                 AsyncImage(
-                    model = it, contentDescription = null, contentScale = ContentScale.Crop,
+                    model = modelOf(it), contentDescription = null, contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize()
                 )
             }
@@ -543,84 +567,131 @@ private fun MorphCover(
 }
 
 /**
- * 同一个标题 / 歌手节点：位置从播放条里（封面右边）连续挪到页面里（封面下边），字号同步变大。
- * 位置在 layout 阶段读 progress；字号按 1sp 量化，一次完整拖动最多重组七八次。
+ * 同一份标题 / 歌手：位置从播放条里（封面右边、竖直居中）连续挪到页面里（顶部标题行），
+ * 字号 14→20sp、歌手 12→13sp、行距 0→4dp、颜色从主题色过渡到白色（页面是深色底）。
+ * 位置在 layout 里按 progress 插值；字号 / 颜色 / 字重按小步量化，一次拖动只重组几次。
  */
 @Composable
 private fun MorphTitle(
     song: Song?,
     barH: Float,
-    barCover: Float,
     barPad: Float,
+    barCover: Float,
+    barGap: Float,
+    barButtons: Float,
     pagePad: Float,
-    pageTop: Float,
-    oneDp: Float,
-    titleColor: Color,
-    artistColor: Color,
+    pageTitleRight: Float,
+    statusTop: Float,
+    pageTopPad: Float,
+    pageTitleRow: Float,
+    hintW: Float,
+    barTitleColor: Color,
+    barArtistColor: Color,
     dragPx: Float,
-    onWidth: (Float) -> Unit,
+    hintOn: Boolean,
 ) {
     val titleSp by remember {
         derivedStateOf {
             val e = PlayerPage.contentScaleOf(PlayerPage.progress.coerceIn(0f, 1f))
-            (MorphSpec.TitleBarSp + (MorphSpec.TitlePageSp - MorphSpec.TitleBarSp) * e).roundToInt()
+            (MorphSpec.BarTitleSp + (MorphSpec.PageTitleSp - MorphSpec.BarTitleSp) * e).roundToInt()
         }
     }
     val artistSp by remember {
         derivedStateOf {
             val e = PlayerPage.contentScaleOf(PlayerPage.progress.coerceIn(0f, 1f))
-            (MorphSpec.ArtistBarSp + (MorphSpec.ArtistPageSp - MorphSpec.ArtistBarSp) * e).roundToInt()
+            (MorphSpec.BarArtistSp + (MorphSpec.PageArtistSp - MorphSpec.BarArtistSp) * e).roundToInt()
         }
     }
-    val barTextX = barPad + barCover + 12f * oneDp
+    // 0..8 级：颜色 / 行距 / 字重都按它量化，跨一级才重组
+    val mixStep by remember {
+        derivedStateOf {
+            (PlayerPage.contentScaleOf(PlayerPage.progress.coerceIn(0f, 1f)) * 8f).roundToInt()
+        }
+    }
+    val mix = mixStep / 8f
+    val titleColor = lerp(barTitleColor, Color.White, mix)
+    val artistColor = lerp(barArtistColor, Color.White.copy(alpha = 0.6f), mix)
+    val weight = if (mixStep >= 4) FontWeight.Medium else FontWeight.SemiBold
+    val gapDp = (4f * mix).roundToInt()
+
     Box(
         Modifier.layout { measurable, c ->
             val e = PlayerPage.contentScaleOf(PlayerPage.progress.coerceIn(0f, 1f))
-            val fullW = c.maxWidth.toFloat()
-            val pageTextW = (fullW - pagePad * 2f).coerceAtLeast(1f)
-            val barTextW = (fullW - barTextX - 108f * oneDp).coerceAtLeast(1f)  // 右侧让出两个按钮
-            val w = barTextW + (pageTextW - barTextW) * e
-            val maxH = if (c.maxHeight == Constraints.Infinity) 400 else c.maxHeight
+            val h = c.maxHeight.toFloat()
+            val w = c.maxWidth.toFloat()
+            val barTextX = barPad + barCover + barGap
+            val barTextW = (w - barTextX - barButtons - barPad).coerceAtLeast(1f)
+            val pageTextW = (w - pagePad * 2f - pageTitleRight).coerceAtLeast(1f)
+            val textW = barTextW + (pageTextW - barTextW) * e
             val ph = measurable.measure(
                 Constraints(
-                    minWidth = w.roundToInt(), maxWidth = w.roundToInt(),
-                    minHeight = 0, maxHeight = maxH
+                    minWidth = textW.roundToInt().coerceAtLeast(1),
+                    maxWidth = textW.roundToInt().coerceAtLeast(1),
+                    minHeight = 0,
+                    maxHeight = h.roundToInt().coerceAtLeast(1)
                 )
             )
+            // 两个"条带"的顶边按同一个 e 插值：播放条那条在容器最下面，页面那条在状态栏下面
+            val barTop = h - barH
+            val pageTop = statusTop + pageTopPad
+            val bandTop = barTop + (pageTop - barTop) * e
             val x = barTextX + (pagePad - barTextX) * e
-            val barY = (barH - ph.height) / 2f
-            // 页面态：标题贴在这张封面下边（封面跟着 e 长大，标题就跟着往下走）
-            val pageSide = (fullW - pagePad * 2f).coerceAtLeast(1f)
-            val y = barY + ((pageTop + pageSide + 12f * oneDp) - barY) * e
-            onWidth(pageTextW)
-            layout(c.maxWidth, barH.roundToInt()) {
+            val y = bandTop + (pageTitleRow - ph.height) / 2f
+            layout(w.roundToInt(), h.roundToInt()) {
                 ph.place(x.roundToInt(), y.roundToInt())
             }
         }
     ) {
-        Column(
-            Modifier
-                .fillMaxWidth()
-                .graphicsLayer {
-                    // 横滑切歌只属于播放条状态
-                    translationX = if (PlayerPage.progress > 0.02f) 0f else dragPx
-                }
-        ) {
+        Box(Modifier.fillMaxSize().clipToBounds(), contentAlignment = Alignment.CenterStart) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .graphicsLayer {
+                        // 横滑切歌只属于播放条状态
+                        translationX = if (PlayerPage.progress > 0.02f) 0f else dragPx
+                    }
+            ) {
+                Text(
+                    song?.title ?: stringResource(R.string.not_playing),
+                    color = titleColor,
+                    fontWeight = weight,
+                    fontSize = titleSp.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (gapDp > 0) Spacer(Modifier.height(gapDp.dp))
+                Text(
+                    song?.artist ?: "—",
+                    color = artistColor,
+                    fontSize = artistSp.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            // 方向提示：和手指同向移动，但走得更快，拖到切歌阈值时正好停在文本区中间
             Text(
-                song?.title ?: "未在播放",
-                color = titleColor,
-                fontWeight = FontWeight.SemiBold,
-                fontSize = titleSp.sp,
+                stringResource(R.string.mini_swipe_next),
+                fontSize = 13.sp,
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            Spacer(Modifier.height(4.dp))
-            Text(
-                song?.artist ?: "—",
                 color = artistColor,
-                fontSize = artistSp.sp,
+                modifier = Modifier.graphicsLayer {
+                    val d = dragPx
+                    translationX = SWIPE_HINT_LEAD * d + hintW * SWIPE_HINT_START
+                    alpha = if (hintOn && d < 0f && PlayerPage.progress < 0.02f)
+                        (abs(d) / (hintW * 0.12f)).coerceIn(0f, 1f) else 0f
+                }
+            )
+            Text(
+                stringResource(R.string.mini_swipe_prev),
+                fontSize = 13.sp,
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis
+                color = artistColor,
+                modifier = Modifier.graphicsLayer {
+                    val d = dragPx
+                    translationX = SWIPE_HINT_LEAD * d - hintW * SWIPE_HINT_START
+                    alpha = if (hintOn && d > 0f && PlayerPage.progress < 0.02f)
+                        (abs(d) / (hintW * 0.12f)).coerceIn(0f, 1f) else 0f
+                }
             )
         }
     }

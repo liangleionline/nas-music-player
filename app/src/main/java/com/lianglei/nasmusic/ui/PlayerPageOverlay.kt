@@ -107,6 +107,18 @@ internal object PlayerPage {
     /** 浮层自身在根坐标里的左上角（用来把 [barCoverRect] 换到内容层的本地坐标） */
     internal var layerOrigin: Offset by mutableStateOf<Offset>(Offset.Zero)
 
+    /**
+     * v1.5.66（分支）：播放页里"封面 ↔ 歌词"左右滑动的位移由 PlayerScreen 写、MorphPlayerHost 读，
+     * 这样被抽出来单独画的那张封面才会跟着滑走、歌词从右边进来。
+     */
+    internal var coverSlidePx by mutableFloatStateOf(0f)
+
+    /** 容器铺满时的真实高度（px）：页面态封面要在整页里居中，不能拿屏幕参数估 */
+    internal var fullHeightPx = 0f
+
+    /** 播放页底部那排控件（进度条 + 三键 + 操作行）的实测高度：页面态封面要在它上面居中 */
+    internal var pageBottomBlockPx by mutableFloatStateOf(0f)
+
     private var scope: kotlinx.coroutines.CoroutineScope? = null
     private var job: Job? = null
     private var idleJob: Job? = null
