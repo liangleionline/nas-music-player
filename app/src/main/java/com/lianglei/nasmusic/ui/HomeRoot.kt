@@ -12,7 +12,9 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
@@ -61,7 +63,6 @@ import android.animation.ValueAnimator
 import android.view.animation.DecelerateInterpolator
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.res.stringResource
-import com.lianglei.nasmusic.PlayerActivity
 import com.lianglei.nasmusic.R
 import coil.compose.AsyncImage
 import com.lianglei.nasmusic.data.MusicSource
@@ -116,46 +117,6 @@ internal fun isWideLayout(): Boolean {
 
 /** 迷你播放条高度：v1.5.18 起播放条固定在 HomeRoot 顶层，Scaffold 只留同高占位 */
 private val MINI_PLAYER_HEIGHT = 56.dp
-
-/**
- * 播放页弹出过渡的首页联动状态（v1.5.62）。
- *
- * 播放页是独立 Activity，弹出走系统窗口动画（SurfaceFlinger 只做图层变换，弱 GPU 不丢帧）。
- * 但从录屏逐帧看，Salt Player 弹出过程中露在播放页上方的那一条首页始终是半暗的，
- * 播放页一到位就完全看不见了——所以这层遮罩只能在首页自己这边补：
- * 点开时给首页盖一层约 50% 黑幕，返回时立刻撤掉（录屏里退出过程首页是亮的）。
- */
-internal object PlayerPageTransition {
-    /** true = 首页盖半暗遮罩 */
-    val scrim = mutableStateOf(false)
-
-    /** 播放页半暗遮罩的不透明度（录屏逐帧测出来约 48%） */
-    const val SCRIM_ALPHA = 0.5f
-
-    fun begin() { scrim.value = true }
-
-    fun end() { scrim.value = false }
-}
-
-/**
- * 首页那一层半暗遮罩。完全透明时不占绘制，也不拦截触摸。
- * 透明度只在 graphicsLayer（绘制阶段）读，动画过程不触发重组。
- */
-@Composable
-private fun PlayerOpenScrim(modifier: Modifier = Modifier) {
-    val on = PlayerPageTransition.scrim.value
-    val alpha = remember { Animatable(0f) }
-    LaunchedEffect(on) {
-        // 进：90ms 快速压暗（录屏里第一帧就已经是暗的）；出：直接清零，退出过程中首页保持全亮
-        alpha.animateTo(if (on) 1f else 0f, tween(if (on) 90 else 0))
-    }
-    Box(
-        modifier.fillMaxSize()
-            .graphicsLayer { this.alpha = alpha.value * PlayerPageTransition.SCRIM_ALPHA }
-            .background(Color.Black)
-    )
-}
-
 
 /**
  * 主入口（v1.4.15 重构：改用 Google 官方 DrawerLayout）。
@@ -229,7 +190,8 @@ fun HomeRoot() {
                 onCloseDrawer = {},
                 isWide = true
             )
-            PlayerOpenScrim()
+            // v1.5.63 播放页浮层（必须最后组合，才能盖住侧栏与播放条）
+            PlayerPageOverlay()
         }
         return
     }
@@ -306,8 +268,8 @@ fun HomeRoot() {
     // 全局只有这一份，抽屉开合/页面切换都影响不到它的位置。
     HomeMiniPlayer(context, Modifier.align(Alignment.BottomCenter).fillMaxWidth())
 
-    // v1.5.62 播放页弹出时压暗首页（播放页是上层窗口，滑上来时露出的那一截首页要是半暗的）
-    PlayerOpenScrim()
+    // v1.5.63 播放页浮层：盖在抽屉、列表与播放条之上
+    PlayerPageOverlay()
     }
 }
 
@@ -318,22 +280,20 @@ private fun HomeMiniPlayer(context: Context, modifier: Modifier = Modifier) {
     val currentIndex by PlayerManager.currentIndex.collectAsStateWithLifecycle()
     val isPlaying by PlayerManager.isPlaying.collectAsStateWithLifecycle()
     val buffering by PlayerManager.buffering.collectAsStateWithLifecycle()
+    // 拖动换算进度要用屏高：录屏里页面顶边 = (1-p)·屏高，跟手比例就是 1:1
+    val screenHeightPx = with(LocalDensity.current) {
+        LocalConfiguration.current.screenHeightDp.dp.toPx()
+    }
     MiniPlayer(
         song = queue.getOrNull(currentIndex),
         isPlaying = isPlaying,
         buffering = buffering,
-        onClick = {
-            PlayerPageTransition.begin()
-            context.startActivity(android.content.Intent(context, PlayerActivity::class.java))
-            (context as? android.app.Activity)?.overridePendingTransition(R.anim.slide_in_bottom, 0)
-        },
-        onQueue = {
-            PlayerPageTransition.begin()
-            context.startActivity(
-                android.content.Intent(context, PlayerActivity::class.java).apply { putExtra("showQueue", true) }
-            )
-            (context as? android.app.Activity)?.overridePendingTransition(R.anim.slide_in_bottom, 0)
-        },
+        onClick = { PlayerPage.openFromTap() },
+        onQueue = { PlayerPage.openFromTap(showQueuePage = true) },
+        onTouchDown = { PlayerPage.prewarm() },
+        onOpenDragStart = { PlayerPage.dragBegin(screenHeightPx) },
+        onOpenDrag = { dy -> PlayerPage.dragBy(dy) },
+        onOpenDragEnd = { vy -> PlayerPage.dragEnd(vy) },
         modifier = modifier
     )
 }
@@ -360,15 +320,9 @@ private fun HomeContent(
     val playlists by SourceManager.playlists.collectAsStateWithLifecycle()
     val playlistsLoading by SourceManager.playlistsLoading.collectAsStateWithLifecycle()
 
-    // 打开播放页：独立 Activity + 系统窗口动画（v1.4.81）。
-    // 播放由 PlayerService（前台服务）承载，Activity 切换不影响播放。
+    // 打开播放页（v1.5.63）：同窗口浮层 + 自绘动画，点按是纯平移软着陆，拖动跟手
     fun openPlayer(showQueue: Boolean = false) {
-        PlayerPageTransition.begin()
-        context.startActivity(
-            android.content.Intent(context, PlayerActivity::class.java)
-                .apply { if (showQueue) putExtra("showQueue", true) }
-        )
-        (context as? android.app.Activity)?.overridePendingTransition(R.anim.slide_in_bottom, 0)
+        PlayerPage.openFromTap(showQueuePage = showQueue)
     }
 
     val isDetail = currentRoute?.startsWith("artist/") == true ||
@@ -843,6 +797,10 @@ private fun MiniPlayer(
     buffering: Boolean,
     onClick: () -> Unit,
     onQueue: () -> Unit,
+    onTouchDown: () -> Unit = {},
+    onOpenDragStart: () -> Unit = {},
+    onOpenDrag: (Float) -> Unit = {},
+    onOpenDragEnd: (Float) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val scope = rememberCoroutineScope()
@@ -920,6 +878,35 @@ private fun MiniPlayer(
     Surface(modifier = modifier, color = MaterialTheme.colorScheme.surface) {
         Row(
             Modifier.fillMaxWidth().height(MINI_PLAYER_HEIGHT)
+                // v1.5.63：按下就先把播放页组合出来（进度 0，看不见），
+                // 之后无论点开还是往上拖，都不会卡在"首帧还没画出来"上
+                .pointerInput(Unit) {
+                    awaitPointerEventScope {
+                        awaitFirstDown(requireUnconsumed = false)
+                        onTouchDown()
+                    }
+                }
+                // v1.5.63：按住往上拖 → 播放页跟着手指长出来（Salt Player 同款手势）
+                .pointerInput(Unit) {
+                    val openTracker = VelocityTracker()
+                    detectVerticalDragGestures(
+                        onDragStart = { offset ->
+                            openTracker.resetTracking()
+                            openTracker.addPosition(0, offset)
+                            onOpenDragStart()
+                        },
+                        onVerticalDrag = { change, dy ->
+                            change.consume()
+                            openTracker.addPosition(change.uptimeMillis, change.position)
+                            onOpenDrag(dy)
+                        },
+                        onDragEnd = {
+                            val vy = runCatching { openTracker.calculateVelocity().y }.getOrDefault(0f)
+                            onOpenDragEnd(vy)
+                        },
+                        onDragCancel = { onOpenDragEnd(0f) }
+                    )
+                }
                 .pointerInput(canNext, canPrev) {
                     detectHorizontalDragGestures(
                         onDragStart = {

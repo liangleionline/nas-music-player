@@ -1,0 +1,346 @@
+package com.lianglei.nasmusic.ui
+
+import android.app.Activity
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.AnimationSpec
+import androidx.compose.animation.core.CubicBezierEasing
+import androidx.compose.animation.core.FastOutLinearInEasing
+import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.animation.core.Animatable
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import androidx.core.view.WindowInsetsControllerCompat
+import com.lianglei.nasmusic.ui.screens.PlayerScreen
+import com.lianglei.nasmusic.ui.screens.QueueScreen
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlin.math.pow
+
+/**
+ * 播放页浮层（v1.5.63）。
+ *
+ * 为什么从独立 Activity 改回同窗口浮层：
+ *  - v1.5.62 用 overridePendingTransition 走系统窗口动画，Android 14（targetSdk 34）上点开播放页
+ *    完全没有动画——这版改成自己驱动的浮层，不再依赖系统窗口动画；
+ *  - 更关键的是"手指按住底部播放条往上拖、播放页跟着手指长出来"这种跟手效果窗口动画做不到：
+ *    手指还属于首页那个窗口，另一个 Activity 的窗口没法被这只手指驱动。
+ *
+ * 性能：整页只合成一次，动画和拖动只改 graphicsLayer 的 translationY / scale（RenderNode 层变换），
+ * 手势过程不重组、不重新布局；烟雾背景与歌词仍各自局部更新。
+ *
+ * 动效参数来自对 Salt Player 录屏的逐帧量测（720×1568 / 30fps）：
+ *  - 点按弹出：纯平移，不缩放不淡入，560ms 指数软着陆（前 37% 时间走完 93% 行程，
+ *    剩 112px 时每帧位移衰减比稳定在 ~0.65）；
+ *  - 手指拖动：页面是"卡片"，缩放绕自身顶边（transformOrigin y=0，实测页面顶边 = (1-p)·屏高），
+ *    缩放 s(p) 由 p 反解：p=0.24→0.36、0.41→0.60、0.54→0.76、0.62→0.84、0.75→0.94、0.92→1.0；
+ *  - 收起：同样按 p 缩回去，最后缩到底部播放条那么大（录屏末尾就是缩成一条播放条）。
+ */
+internal object PlayerPage {
+
+    /** 0 = 完全收起（整页停在屏幕下方一屏处），1 = 铺满 */
+    var progress by mutableFloatStateOf(0f)
+        private set
+
+    /** 1 = 按进度缩放（拖动的"卡片"手感）；0 = 纯平移（点按弹出，录屏里点按不缩放） */
+    var scaleMix by mutableFloatStateOf(0f)
+        private set
+
+    /** 是否参与组合（收起后延迟释放，避免每次点开都重新组合一遍） */
+    var visible by mutableStateOf(false)
+        private set
+
+    /**
+     * 遮罩层是否可以拦截触摸（进度 > 0 时才铺）。
+     *
+     * 这个状态必须有：按下播放条会先 prewarm（visible=true、进度还是 0），
+     * 如果遮罩这时候就铺上去，它会把播放条的点击吃掉——点播放条会变成"点空白收起"。
+     */
+    var blocking by mutableStateOf(false)
+        private set
+
+    /** 队列页展开状态 */
+    var showQueue by mutableStateOf(false)
+
+    /** 当前浮层高度（px）：拖动换算进度用，由浮层自己量出来 */
+    internal var heightPx = 0f
+
+    private var scope: kotlinx.coroutines.CoroutineScope? = null
+    private var job: Job? = null
+    private var idleJob: Job? = null
+
+    private const val OPEN_MS = 560
+    private const val CLOSE_MS = 220
+    /** 首页压暗强度（录屏实测弹出时露出的那一截首页约 48%） */
+    private const val SCRIM = 0.5f
+    /** 录屏反解的软着陆曲线：controlX1=0.14 Y1=1.0 X2=0.30 Y2=1.0 */
+    private val OPEN_EASING = CubicBezierEasing(0.14f, 1f, 0.30f, 1f)
+
+    internal fun attach(s: kotlinx.coroutines.CoroutineScope) {
+        scope = s
+    }
+
+    /**
+     * 点按播放条弹出：纯平移 + 软着陆曲线。
+     * 录屏里点按弹出的封面纹理宽度全程不变（不缩放）、亮度不变（不淡入），所以这里 scaleMix 归零。
+     */
+    fun openFromTap(showQueuePage: Boolean = false) {
+        showQueue = showQueuePage
+        visible = true
+        scaleMix = 0f
+        animateTo(1f, tween(OPEN_MS, easing = OPEN_EASING))
+    }
+
+    /** 收起：缩回底部播放条（录屏里收起比弹出快得多，约 180~220ms） */
+    fun close() {
+        showQueue = false
+        animateTo(0f, tween(CLOSE_MS, easing = FastOutLinearInEasing))
+    }
+
+    // ---------------- 手指拖动 ----------------
+
+    /** 手指按下：先把页面组合出来（进度仍是 0，看不见），后面拖动/点开就不用等首帧 */
+    fun prewarm() {
+        idleJob?.cancel()
+        idleJob = null
+        if (!visible) visible = true
+        // 只是按下没拖也没点（比如横向滑走切歌）→ 1.5s 后释放，不让它一直空跑
+        idleJob = scope?.launch {
+            delay(1500)
+            if (progress <= 0.001f && scaleMix == 0f) visible = false
+        }
+    }
+
+    /** 开始拖：进入"卡片"模式（按进度缩放） */
+    fun dragBegin(h: Float = 0f) {
+        job?.cancel()
+        idleJob?.cancel()
+        idleJob = null
+        if (h > 0f) heightPx = h
+        visible = true
+        scaleMix = 1f
+    }
+
+    /** 跟手：dy < 0 是手指往上（页面往上长） */
+    fun dragBy(dy: Float) {
+        val h = heightPx.coerceAtLeast(1f)
+        applyProgress((progress - dy / h).coerceIn(0f, 1f))
+    }
+
+    /** 唯一的进度写入口：顺带维护 blocking（只在跨过阈值时写一次，不会每帧触发重组） */
+    private fun applyProgress(v: Float) {
+        progress = v
+        val b = v > 0.004f
+        if (blocking != b) blocking = b
+    }
+
+    /** 松手：按速度/过没过半决定开还是收 */
+    fun dragEnd(velocityY: Float) {
+        val open = when {
+            velocityY <= -1100f -> true
+            velocityY >= 1100f -> false
+            else -> progress >= 0.5f
+        }
+        if (open) {
+            // 剩余行程越短，补完的动画也越短，松手后不会"拖泥带水"
+            val ms = (200 + 360 * (1f - progress)).toInt().coerceIn(200, 560)
+            animateTo(1f, tween(ms, easing = OPEN_EASING))
+        } else {
+            close()
+        }
+    }
+
+    /** 拖动中途被打断（多点触控、队列页弹出等） */
+    fun abortDrag() {
+        if (progress <= 0.001f) {
+            visible = false
+        } else {
+            dragEnd(0f)
+        }
+    }
+
+    private fun animateTo(target: Float, spec: AnimationSpec<Float>) {
+        val sc = scope
+        if (sc == null) {
+            applyProgress(target)
+            visible = target > 0f
+            return
+        }
+        job?.cancel()
+        idleJob?.cancel()
+        idleJob = null
+        job = sc.launch {
+            animate(progress, target, animationSpec = spec) { v, _ -> applyProgress(v) }
+            if (target <= 0f) scheduleIdleDispose()
+        }
+    }
+
+    /** 收起 1.5s 后释放组合（保留一会儿是为了"关了马上又点开"不用重新组合） */
+    private fun scheduleIdleDispose() {
+        idleJob?.cancel()
+        idleJob = scope?.launch {
+            delay(1500)
+            if (progress <= 0.001f) visible = false
+        }
+    }
+
+    /**
+     * 卡片缩放：p 越小缩得越小。系数由录屏逐帧反解（页面顶边固定 = (1-p)·屏高 时，
+     * 量出的缩放正好落在这条曲线上，最大偏差 <0.03）。
+     */
+    fun scaleOf(p: Float): Float {
+        if (p >= 1f) return 1f
+        val t = (1f - p) / 0.465f
+        return (1f - 0.24f * t.pow(2.2f)).coerceIn(0.3f, 1f)
+    }
+
+    fun scrimAlpha(): Float = SCRIM * progress
+}
+
+/**
+ * 播放页浮层宿主：盖在首页之上，负责压暗、位移动画、拖动收起、返回键与队列页浮层。
+ * 必须作为根 Box 的最后一个子节点组合，才能在抽屉/播放条之上。
+ */
+@Composable
+internal fun PlayerPageOverlay() {
+    val scope = rememberCoroutineScope()
+    // 必须先 attach：列表页点歌的 openPlayer() 也要能驱动动画
+    LaunchedEffect(scope) { PlayerPage.attach(scope) }
+
+    if (!PlayerPage.visible) return
+
+    val ctx = LocalContext.current
+    val activity = ctx as? Activity
+
+    // 播放页是深色底：这层在的时候状态栏图标必须是白的（首页白天主题是深色图标）
+    LaunchedEffect(Unit) {
+        val w = activity?.window ?: return@LaunchedEffect
+        WindowInsetsControllerCompat(w, w.decorView).isAppearanceLightStatusBars = false
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            val w = activity?.window ?: return@onDispose
+            WindowInsetsControllerCompat(w, w.decorView).isAppearanceLightStatusBars = true
+        }
+    }
+
+    // 返回键：先收队列页，再收播放页（这里的组合晚于首页的返回处理，优先级更高）
+    BackHandler {
+        if (PlayerPage.showQueue) PlayerPage.showQueue = false else PlayerPage.close()
+    }
+
+    // 记住回调，避免队列页开合时把整页重组带出来
+    val onOpenQueue = remember { { PlayerPage.showQueue = true } }
+    val onClosePage = remember { { PlayerPage.close() } }
+
+    Box(Modifier.fillMaxSize()) {
+        // 1) 首页压暗层：跟着进度压暗；点空白处收起。
+        //    只有真正开始出现（progress > 0）才铺，否则 prewarm 阶段会把播放条的点击吃掉。
+        if (PlayerPage.blocking) {
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .drawBehind { drawRect(Color.Black, alpha = PlayerPage.scrimAlpha()) }
+                    .pointerInput(Unit) { detectTapGestures { PlayerPage.close() } }
+            )
+        }
+
+        // 2) 播放页本体：只做图层变换
+        Box(
+            Modifier
+                .fillMaxSize()
+                .onSizeChanged { PlayerPage.heightPx = it.height.toFloat() }
+                .graphicsLayer {
+                    val p = PlayerPage.progress
+                    translationY = (1f - p) * size.height
+                    val s = 1f + (PlayerPage.scaleOf(p) - 1f) * PlayerPage.scaleMix
+                    scaleX = s
+                    scaleY = s
+                    transformOrigin = TransformOrigin(0.5f, 0f)
+                    // 卡片态才要圆角，铺满时是直角
+                    val r = 26f * (1f - p)
+                    clip = r > 0.5f
+                    if (r > 0.5f) shape = RoundedCornerShape(r.dp)
+                }
+                .pointerInput(Unit) {
+                    // 页面上往下拖 = 收起（歌词列表、进度条的拖动会被子节点消费掉，不会走到这里）
+                    val tracker = VelocityTracker()
+                    var active = false
+                    detectVerticalDragGestures(
+                        onDragStart = { offset ->
+                            active = !PlayerPage.showQueue && PlayerPage.progress > 0.02f
+                            if (active) {
+                                PlayerPage.dragBegin()
+                                tracker.resetTracking()
+                                tracker.addPosition(0, offset)
+                            }
+                        },
+                        onVerticalDrag = { change, dy ->
+                            if (active) {
+                                change.consume()
+                                tracker.addPosition(change.uptimeMillis, change.position)
+                                PlayerPage.dragBy(dy)
+                            }
+                        },
+                        onDragEnd = {
+                            if (active) {
+                                val vy = runCatching { tracker.calculateVelocity().y }.getOrDefault(0f)
+                                PlayerPage.dragEnd(vy)
+                            }
+                            active = false
+                        },
+                        onDragCancel = {
+                            if (active) PlayerPage.abortDrag()
+                            active = false
+                        }
+                    )
+                }
+        ) {
+            PlayerScreen(
+                onOpenQueue = onOpenQueue,
+                onClose = onClosePage,
+                // prewarm 阶段（还看不见）先把烟雾帧循环停掉，别让它在后台空转
+                backgroundRunning = PlayerPage.blocking,
+            )
+
+            // 3) 队列页浮层（迁移自 PlayerActivity，280ms 滑入）
+            val queueSlide = remember { Animatable(1f) }
+            LaunchedEffect(PlayerPage.showQueue) {
+                if (PlayerPage.showQueue) queueSlide.animateTo(0f, tween(280))
+                else queueSlide.animateTo(1f, tween(280))
+            }
+            if (PlayerPage.showQueue || queueSlide.value < 1f) {
+                Box(
+                    Modifier.fillMaxSize().graphicsLayer {
+                        translationY = queueSlide.value * size.height
+                    }
+                ) {
+                    QueueScreen(onClose = { PlayerPage.showQueue = false })
+                }
+            }
+        }
+    }
+}

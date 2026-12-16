@@ -377,7 +377,13 @@ private fun onlineSourceLabel(key: String): String = when (key.lowercase()) {
 }
 
 @Composable
-fun PlayerScreen(onOpenQueue: () -> Unit = {}, backgroundRunning: Boolean = true) {
+fun PlayerScreen(
+    onOpenQueue: () -> Unit = {},
+    backgroundRunning: Boolean = true,
+    // v1.5.63：播放页改回首页同窗口浮层，收起动作交给浮层自己（传 null 时退回系统返回键，
+    // 独立 Activity 入口仍然可用）
+    onClose: (() -> Unit)? = null,
+) {
     val queue by PlayerManager.queue.collectAsStateWithLifecycle()
     val idx by PlayerManager.currentIndex.collectAsStateWithLifecycle()
     val bound by PlayerManager.bound.collectAsStateWithLifecycle()
@@ -836,8 +842,9 @@ fun PlayerScreen(onOpenQueue: () -> Unit = {}, backgroundRunning: Boolean = true
                 onOpenQueue = onOpenQueue,
                 onMore = { showTrackInfo = true },
                 onClose = {
-                    (ctx.findActivity() as? androidx.activity.ComponentActivity)
-                        ?.onBackPressedDispatcher?.onBackPressed()
+                    onClose?.invoke()
+                        ?: (ctx.findActivity() as? androidx.activity.ComponentActivity)
+                            ?.onBackPressedDispatcher?.onBackPressed()
                 },
             )
         } else {
