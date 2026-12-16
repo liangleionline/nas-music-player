@@ -818,14 +818,22 @@ fun PlayerScreen(
     // 内部 Slider/IconButton 等子节点不受影响，正常响应。
     // v1.5.58：平板横屏改双栏播放页（左封面 + 右歌词/控制，右侧可自动隐藏）；手机与平板竖屏不变。
     val isWide = isWideLayout()
+    // v1.5.65：底色 + 烟雾整层随进度变实（拖动初期是半透明的）。
+    // 录屏 f186（p=0.14）里面板只是薄薄一层洗色、下面播放条的内容还看得见；
+    // 到 p≈0.30 就基本不透。这样"拉起来"的是同一块面，而不是另做的一页从下面盖上来。
+    // 平板横屏保持常驻不透明（双栏页不做内容缩放，半透明只会显得脏）。
+    val bgAlphaMod = Modifier.graphicsLayer {
+        val mix = contentMix()
+        alpha = if (isWide || mix <= 0.001f) 1f
+        else PlayerPage.bgAlphaOf(openProgress().coerceIn(0f, 1f))
+    }
     Box(
-        Modifier.fillMaxSize().background(animatedBase)
+        Modifier.fillMaxSize()
     ) {
-        // 背景（烟雾渐变 + 中央光晕 + 垂直暗化遮罩）合并为单层 Canvas：
-        // 内容只静态绘制一次，动画只改 graphicsLayer 的旋转/缩放合成变换（零像素重绘），
-        // 且全屏绘制层从 4 层压到 1 层（消除 overdraw）→ TV 盒子弱 GPU 也不掉帧。
-        // running=false（播放页隐藏）时帧循环暂停，零消耗。
-        SmokeBackdrop(palette = smokePalette, running = backgroundRunning, centerFill = animatedBase)
+        Box(Modifier.fillMaxSize().then(bgAlphaMod)) {
+            Box(Modifier.fillMaxSize().background(animatedBase))
+            SmokeBackdrop(palette = smokePalette, running = backgroundRunning, centerFill = animatedBase)
+        }
         if (isWide) {
             // 平板横屏：左封面 + 右歌词/控制（右侧静置自动隐藏，点封面唤出）
             PlayerWideContent(
@@ -870,9 +878,20 @@ fun PlayerScreen(
                 val s = 1f + (PlayerPage.contentScaleOf(p) - 1f) * mix
                 scaleX = s
                 scaleY = s
-                transformOrigin = TransformOrigin(0.16f, 0f)
-                // 内容原点比面板顶边高约 3.7% 屏高（录屏 f430/f275 两帧都是这个偏移），p>0.65 后归零
-                translationY = -0.037f * size.height * min(1f, (1f - p) / 0.35f) * mix
+                // v1.5.65：支点 = 底部播放条封面的中心（不在屏幕上时退回屏宽 16% / 顶边）。
+                // p→0 时整块内容正好收成那个小封面，拖出来就是"小图标变大"，同一个控件的伸缩；
+                // 而不是一整页从下面盖上来（用户反馈的"两个东西"）。
+                val r = PlayerPage.barCoverRect
+                transformOrigin = if (r != null && r.width > 0f) {
+                    val cx = r.center.x - PlayerPage.layerOrigin.x
+                    val cy = r.center.y - PlayerPage.layerOrigin.y
+                    TransformOrigin(
+                        (cx / size.width).coerceIn(-1f, 2f),
+                        ((cy - size.height) / size.height).coerceIn(-1f, 1f)
+                    )
+                } else {
+                    TransformOrigin(0.16f, 0f)
+                }
             }
         }
         // 非封面内容（标题/进度/控制）随进度淡出，封面保持不透明：录屏 f430（p=0.40）里只剩封面还亮着

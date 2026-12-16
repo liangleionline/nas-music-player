@@ -33,6 +33,8 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -1033,7 +1035,12 @@ private fun MiniPlayerCover(song: Song?) {
         previous = null
     }
 
-    Box(Modifier.size(40.dp).clip(RoundedCornerShape(6.dp))) {
+    Box(
+        Modifier.size(40.dp).clip(RoundedCornerShape(6.dp))
+            // v1.5.65：把封面矩形报给播放页浮层——拖动展开时内容层的缩放支点就落在这个小封面中心，
+            // 于是播放页是从这个小图标"长"出来的同一个控件，而不是另做的一页盖上来
+            .onGloballyPositioned { PlayerPage.barCoverRect = it.boundsInRoot() }
+    ) {
         previous?.let { MiniPlayerCoverImage(it) }
         Box(Modifier.fillMaxSize().graphicsLayer { alpha = fade.value }) {
             MiniPlayerCoverImage(shown)

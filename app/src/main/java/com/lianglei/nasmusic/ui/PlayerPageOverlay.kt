@@ -24,12 +24,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.animation.core.Animatable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.view.WindowInsetsControllerCompat
@@ -92,6 +94,18 @@ internal object PlayerPage {
 
     /** 当前浮层高度（px）：拖动换算进度用，由浮层自己量出来 */
     internal var heightPx = 0f
+
+    /**
+     * 底部播放条封面的矩形（根坐标），由 [com.lianglei.nasmusic.ui.MiniPlayer] 里量出来。
+     *
+     * v1.5.65：拖动时内容层要"从这个小封面长出来"——缩放支点直接放在这个矩形的中心，
+     * 于是 p→0 时整块内容正好收成播放条封面的位置和大小，视觉上和播放条是同一个控件
+     * （录屏里就是这个效果：封面从小图标变大，而不是一个页面从下面盖上来）。
+     */
+    internal var barCoverRect: Rect? by mutableStateOf<Rect?>(null)
+
+    /** 浮层自身在根坐标里的左上角（用来把 [barCoverRect] 换到内容层的本地坐标） */
+    internal var layerOrigin: Offset by mutableStateOf<Offset>(Offset.Zero)
 
     private var scope: kotlinx.coroutines.CoroutineScope? = null
     private var job: Job? = null
@@ -222,8 +236,13 @@ internal object PlayerPage {
         return (1f - (1f - p).pow(1.8f)).coerceIn(0f, 1f)
     }
 
-    /** 收起尾段（p < 0.14）面板整体淡出，视觉上化进底部播放条；录屏 f476→f478 面板直接不见 */
-    fun tailAlpha(p: Float): Float = ((p - 0.02f) / 0.12f).coerceIn(0f, 1f)
+    /** 面板底色/烟雾的淡入：拖动初期半透明，p≈0.28 就完全变实。
+     *  录屏 f186（p=0.14）面板只是一层薄薄的洗色、下面播放条的内容还看得见，
+     *  f228（p=0.31）就已经完全不透了 */
+    fun bgAlphaOf(p: Float): Float {
+        val t = ((p - 0.02f) / 0.26f).coerceIn(0f, 1f)
+        return t * t * (3f - 2f * t)
+    }
 
     /** 非封面内容（标题/进度/控制）随进度淡出：录屏实测 p≥0.90 满亮、0.70≈0.33、0.62 已看不见 */
     fun contentAlpha(p: Float): Float = ((p - 0.60f) / 0.30f).coerceIn(0f, 1f)
@@ -283,11 +302,11 @@ internal fun PlayerPageOverlay() {
             Modifier
                 .fillMaxSize()
                 .onSizeChanged { PlayerPage.heightPx = it.height.toFloat() }
+                .onGloballyPositioned { PlayerPage.layerOrigin = it.positionInRoot() }
                 .graphicsLayer {
                     val p = PlayerPage.progress
                     translationY = (1f - p) * size.height
                     clip = true
-                    alpha = PlayerPage.tailAlpha(p)
                 }
                 .pointerInput(Unit) {
                     // 页面上往下拖 = 收起（歌词列表、进度条的拖动会被子节点消费掉，不会走到这里）
