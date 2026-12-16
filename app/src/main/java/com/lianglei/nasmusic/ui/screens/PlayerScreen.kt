@@ -43,6 +43,7 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -1092,9 +1093,14 @@ fun PlayerScreen(
             // morph 模式下容器还很矮时，这排控件正好压在播放条上（看不见但会吃掉触摸），
             // 所以等容器长过 42% 再组合进来；高度顺手报出去，封面在页面里的位置要按它算
             if (!morphMode || morphControlsOn) {
+            // v1.5.69：容器还很矮时这排控件是被压扁着量的（Column 把高度分完，它只剩 0~几十 px），
+            // 那个数字不能用来算封面在页面里的位置——只用"容器放得下 + 手指没在拖"时量到的真值
+            val blockMinAbove = with(LocalDensity.current) { 80.dp.toPx() }
             Column(
                 Modifier.fillMaxWidth().then(textAlphaMod)
-                    .onSizeChanged { PlayerPage.pageBottomBlockPx = it.height.toFloat() }
+                    .onGloballyPositioned {
+                        PlayerPage.reportBottomBlock(it.size.height, blockMinAbove)
+                    }
             ) {
             // Progress bar（独立组件：内部 collect pos/dur → 每 500ms 只重组进度条局部）
             PlayerProgressRow()

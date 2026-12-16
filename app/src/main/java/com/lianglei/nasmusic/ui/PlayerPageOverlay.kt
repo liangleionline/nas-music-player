@@ -116,8 +116,39 @@ internal object PlayerPage {
     /** 容器铺满时的真实高度（px）：页面态封面要在整页里居中，不能拿屏幕参数估 */
     internal var fullHeightPx = 0f
 
-    /** 播放页底部那排控件（进度条 + 三键 + 操作行）的实测高度：页面态封面要在它上面居中 */
+    /** 播放页底部那排控件（进度条 + 三键 + 操作行）的实测高度：页面态封面要在它上方居中 */
     internal var pageBottomBlockPx by mutableFloatStateOf(0f)
+
+    /** 单控件容器此刻的真实高度（px）：判断底部那排控件是不是被压扁着量的，要用它 */
+    @Volatile
+    internal var containerPx = 0f
+
+    /** 手指正在拖动：拖动期间任何"量出来的几何"都不许回填，否则封面会被顶一下（v1.5.69） */
+    @Volatile
+    internal var gestureActive = false
+
+    /**
+     * 回填底部控件高度。
+     *
+     * v1.5.69（用户反馈"封面刚开始有明显的一处跳跃"）的根因就在这儿：
+     * 容器还很矮的时候，这排控件被 Column 分不到高度，量出来是 0~几十 px；以前一量到就直接用，
+     * 于是 `pageCy`（页面态封面在屏幕上的中心）从 fallback 一步跳到"控件只有 40px 高"的错误值，
+     * 封面立刻往下一坠，再随着容器长高慢慢爬回来——录屏里就是起始段那一下跳。
+     * 现在只有同时满足：① 手指没在拖；② 容器已经展开到整页高度（静止在页面态）；
+     * ③ 容器高度足够把这排控件（加上上方标题行与三道 8dp 间距）完整放下来，
+     * 才认这个数字。也就是说它只会在"页面完全展开、静止"时被学习一次，
+     * 任何拖动或点开的运动过程里几何都是常量，封面轨迹只剩一条平滑插值曲线。
+     */
+    internal fun reportBottomBlock(hPx: Int, minAbovePx: Float) {
+        if (hPx <= 0) return
+        if (gestureActive) return
+        if (containerPx < hPx + minAbovePx) return
+        // 只在整页展开时采信：容器没长到整页高度，这排控件仍可能被压缩
+        // （用 fullHeightPx：它只由容器 layout 写入整页高度，不会被页面自身的 onSizeChanged 覆盖）
+        if (fullHeightPx <= 0f || containerPx < fullHeightPx - 2f) return
+        val v = hPx.toFloat()
+        if (pageBottomBlockPx != v) pageBottomBlockPx = v
+    }
 
     private var scope: kotlinx.coroutines.CoroutineScope? = null
     private var job: Job? = null
@@ -169,6 +200,7 @@ internal object PlayerPage {
         idleJob?.cancel()
         idleJob = null
         if (h > 0f) heightPx = h
+        gestureActive = true
         visible = true
         scaleMix = 1f
     }
@@ -188,6 +220,7 @@ internal object PlayerPage {
 
     /** 松手：按速度/过没过半决定开还是收 */
     fun dragEnd(velocityY: Float) {
+        gestureActive = false
         val open = when {
             velocityY <= -1100f -> true
             velocityY >= 1100f -> false
@@ -204,6 +237,7 @@ internal object PlayerPage {
 
     /** 拖动中途被打断（多点触控、队列页弹出等） */
     fun abortDrag() {
+        gestureActive = false
         if (progress <= 0.001f) {
             visible = false
         } else {

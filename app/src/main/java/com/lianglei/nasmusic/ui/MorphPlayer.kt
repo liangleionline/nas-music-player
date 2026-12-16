@@ -82,7 +82,6 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.abs
-import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
@@ -118,8 +117,10 @@ internal object MorphSpec {
     val PageCoverRadius = 12.dp
     /** 顶部标题行右侧的投屏图标 + 12dp 间隔 */
     val PageTitleRight = 38.dp
-    /** 播放页底部那排控件的高度估值（真实值由 PlayerScreen 量出来回填） */
-    val PageBottomFallback = 188.dp
+    /** 播放页底部那排控件的高度估值（真实值由 PlayerScreen 量出来回填）
+     *  v1.5.69：188dp → 205dp。按 720×1568 录屏量出来，页面态封面中心 y=652px 反解得这排约 205dp；
+     *  旧估值小了 17dp，会让第一次拖动（还没量到真值）时封面终点偏高约 17dp。 */
+    val PageBottomFallback = 205.dp
 
     const val BarTitleSp = 14f
     const val PageTitleSp = 20f
@@ -178,7 +179,9 @@ internal fun MorphPlayerHost() {
     val pageCenterTop = statusTop + pageTopPad + pageTitleRow + pageRowGap
     val pageCenterBottom = (screenH - navBottom - pageRowGap - bottomBlock - pageRowGap)
         .coerceAtLeast(pageCenterTop + 1f)
-    val pageSide = min((screenW - pagePad * 2f).coerceAtLeast(1f), pageCenterBottom - pageCenterTop)
+    // 播放页里那块封面就是 fillMaxWidth().aspectRatio(1f)：边长恒等于内容宽度，
+    // 跟上下可用高度无关（v1.5.68 里那条 min(可用高度) 会在矮屏/大字上把封面缩掉，已去掉）
+    val pageSide = (screenW - pagePad * 2f).coerceAtLeast(1f)
     val pageCy = (pageCenterTop + pageCenterBottom) / 2f
     val coverRadiusStart = with(density) { MorphSpec.BarCoverRadius.toPx() }
     val coverRadiusEnd = with(density) { MorphSpec.PageCoverRadius.toPx() }
@@ -187,8 +190,10 @@ internal fun MorphPlayerHost() {
 
     // 这些阈值只在跨越时翻转一次，拖动过程不触发重组
     val pageOn by remember { derivedStateOf { PlayerPage.visible || PlayerPage.progress > 0.02f } }
-    // 底部控件只在这个进度之后才组合：薄薄一条时它正好压在播放条上（看不见却能吃到触摸）
-    val controlsOn by remember { derivedStateOf { PlayerPage.progress > 0.06f } }
+    // v1.5.69：底部这排控件一开始就组合好。p≈0 时它被 Column 压成 0 高度、又全透明，
+    // 看不见也吃不到触摸；如果等 progress>0.06 才组合，第一次组合正好落在往上拉的起始那几帧，
+    // 掉的那一两帧就是用户看到的"起手一顿"。
+    val controlsOn = true
     val barButtonsOn by remember { derivedStateOf { PlayerPage.progress < 0.34f } }
     val blocking = PlayerPage.blocking
 
@@ -286,6 +291,8 @@ internal fun MorphPlayerHost() {
                     PlayerPage.fullHeightPx = full.toFloat()
                     PlayerPage.heightPx = full.toFloat()
                     val h = (barH + (full - barH) * p).roundToInt().coerceAtLeast(1)
+                    // 容器此刻的真实高度交出去：底部那排控件被压扁时量到的高度不能用来算封面位置
+                    PlayerPage.containerPx = h.toFloat()
                     val ph = measurable.measure(Constraints.fixed(w, h))
                     layout(w, h) { ph.place(0, 0) }
                 }
