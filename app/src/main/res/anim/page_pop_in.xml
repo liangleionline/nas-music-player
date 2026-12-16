@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  v1.5.62 播放页弹出的缓动曲线（对齐用户提供的 Salt Player 录屏）。
+
+  曲线来源：把录屏（720x1568 / 30fps）弹出过程的位移逐帧量出来，播放页内容整体
+  只平移不缩放，剩余位移依次是 112 → 91 → 59 → 37 → 25 → 16 → 10 → 7 → 4 → 3 → 2 px，
+  即每帧衰减比稳定在 ≈0.65（指数式软着陆），而不是系统 decelerate 那种多项式尾巴。
+
+  用单条三次贝塞尔拟合这条指数曲线，最大偏差 0.55%（整屏高度上约 8px）：
+  一开始极快地把页面推上来（前 37% 时间走完 93% 行程），剩下的行程用很长的软尾巴
+  慢慢贴到位——就是录屏里"弹上来再飘一下"的手感。
+
+  控制点数值由脚本反解，勿随手改：改动会立刻改变尾巴的长短。
+-->
+<pathInterpolator xmlns:android="http://schemas.android.com/apk/res/android"
+    android:controlX1="0.14"
+    android:controlY1="1.0"
+    android:controlX2="0.30"
+    android:controlY2="1.0" />

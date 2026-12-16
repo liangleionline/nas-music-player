@@ -60,9 +60,16 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onResume() {
+        super.onResume()
+        // v1.5.62：从播放页回到首页（播放页窗口已开始缩回去）时立刻撤掉首页遮罩——
+        // 录屏里退出那一下首页是全亮的，不能还压着半暗。放在 onResume 也顺带兜住
+        // "播放页没起来"的极端情况，遮罩不会卡死在首页上。
+        com.lianglei.nasmusic.ui.PlayerPageTransition.end()
+    }
+
     override fun onStart() {
-        super.onStart()
-        // v1.4.44 修复"切后台再回来进度归零/按钮失灵"：
+        super.onStart()        // v1.4.44 修复"切后台再回来进度归零/按钮失灵"：
         // 旧实现 onStop 时 releaseFuture + unbind 置空 controller，回前台重新异步连接；
         // 若连接失败/耗时，controller 持续为 null → tick() 不更新进度(停在0)、
         // togglePlayPause 直接 return(按钮按不动)。现在连接在 Activity 存活期保持：

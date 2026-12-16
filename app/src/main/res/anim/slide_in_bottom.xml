@@ -1,8 +1,16 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!--
+  v1.5.62 播放页弹出（对齐 Salt Player 录屏）。
+
+  纯竖直平移、不缩放不淡入：录屏里播放页一出现就是不透明的全尺寸，被屏幕下沿裁着
+  一路顶上来，最后 112px 用约 330ms 软着陆（曲线见 page_pop_in）。
+  560ms 是总时长；页面在 37% 处（约 207ms）就已经走完 93% 行程，所以看上去是
+  "一下就弹上来，然后轻轻飘到位"。
+-->
 <set xmlns:android="http://schemas.android.com/apk/res/android"
-    android:interpolator="@android:anim/decelerate_interpolator">
+    android:interpolator="@anim/page_pop_in">
     <translate
         android:fromYDelta="100%p"
         android:toYDelta="0"
-        android:duration="300" />
+        android:duration="560" />
 </set>

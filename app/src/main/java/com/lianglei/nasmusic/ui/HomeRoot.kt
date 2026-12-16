@@ -118,6 +118,46 @@ internal fun isWideLayout(): Boolean {
 private val MINI_PLAYER_HEIGHT = 56.dp
 
 /**
+ * 播放页弹出过渡的首页联动状态（v1.5.62）。
+ *
+ * 播放页是独立 Activity，弹出走系统窗口动画（SurfaceFlinger 只做图层变换，弱 GPU 不丢帧）。
+ * 但从录屏逐帧看，Salt Player 弹出过程中露在播放页上方的那一条首页始终是半暗的，
+ * 播放页一到位就完全看不见了——所以这层遮罩只能在首页自己这边补：
+ * 点开时给首页盖一层约 50% 黑幕，返回时立刻撤掉（录屏里退出过程首页是亮的）。
+ */
+internal object PlayerPageTransition {
+    /** true = 首页盖半暗遮罩 */
+    val scrim = mutableStateOf(false)
+
+    /** 播放页半暗遮罩的不透明度（录屏逐帧测出来约 48%） */
+    const val SCRIM_ALPHA = 0.5f
+
+    fun begin() { scrim.value = true }
+
+    fun end() { scrim.value = false }
+}
+
+/**
+ * 首页那一层半暗遮罩。完全透明时不占绘制，也不拦截触摸。
+ * 透明度只在 graphicsLayer（绘制阶段）读，动画过程不触发重组。
+ */
+@Composable
+private fun PlayerOpenScrim(modifier: Modifier = Modifier) {
+    val on = PlayerPageTransition.scrim.value
+    val alpha = remember { Animatable(0f) }
+    LaunchedEffect(on) {
+        // 进：90ms 快速压暗（录屏里第一帧就已经是暗的）；出：直接清零，退出过程中首页保持全亮
+        alpha.animateTo(if (on) 1f else 0f, tween(if (on) 90 else 0))
+    }
+    Box(
+        modifier.fillMaxSize()
+            .graphicsLayer { this.alpha = alpha.value * PlayerPageTransition.SCRIM_ALPHA }
+            .background(Color.Black)
+    )
+}
+
+
+/**
  * 主入口（v1.4.15 重构：改用 Google 官方 DrawerLayout）。
  *
  * 背景：v1.4.1~v1.4.14 自绘 Compose 抽屉（Animatable + translationX + 快照位图），
@@ -189,6 +229,7 @@ fun HomeRoot() {
                 onCloseDrawer = {},
                 isWide = true
             )
+            PlayerOpenScrim()
         }
         return
     }
@@ -264,6 +305,9 @@ fun HomeRoot() {
     // v1.5.18 固定播放条：迷你播放条画在抽屉层之上（页面被推开时它不跟着走），
     // 全局只有这一份，抽屉开合/页面切换都影响不到它的位置。
     HomeMiniPlayer(context, Modifier.align(Alignment.BottomCenter).fillMaxWidth())
+
+    // v1.5.62 播放页弹出时压暗首页（播放页是上层窗口，滑上来时露出的那一截首页要是半暗的）
+    PlayerOpenScrim()
     }
 }
 
@@ -279,10 +323,12 @@ private fun HomeMiniPlayer(context: Context, modifier: Modifier = Modifier) {
         isPlaying = isPlaying,
         buffering = buffering,
         onClick = {
+            PlayerPageTransition.begin()
             context.startActivity(android.content.Intent(context, PlayerActivity::class.java))
             (context as? android.app.Activity)?.overridePendingTransition(R.anim.slide_in_bottom, 0)
         },
         onQueue = {
+            PlayerPageTransition.begin()
             context.startActivity(
                 android.content.Intent(context, PlayerActivity::class.java).apply { putExtra("showQueue", true) }
             )
@@ -317,6 +363,7 @@ private fun HomeContent(
     // 打开播放页：独立 Activity + 系统窗口动画（v1.4.81）。
     // 播放由 PlayerService（前台服务）承载，Activity 切换不影响播放。
     fun openPlayer(showQueue: Boolean = false) {
+        PlayerPageTransition.begin()
         context.startActivity(
             android.content.Intent(context, PlayerActivity::class.java)
                 .apply { if (showQueue) putExtra("showQueue", true) }

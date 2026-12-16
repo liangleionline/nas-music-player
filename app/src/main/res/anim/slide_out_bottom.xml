@@ -1,8 +1,29 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!--
+  v1.5.62 播放页收起（对齐 Salt Player 录屏）。
+
+  录屏里不是对称的"原路滑下去"，而是很快地缩回底部播放条的位置并淡出（约 165~200ms）：
+  播放页内容缩到原来的 0.6、整体往下带一段、同时淡掉，露出下面全亮的首页——
+  首页那一层的半暗遮罩在这之前就已经撤掉了（见 MainActivity.onResume）。
+  简化成缩放+平移+淡出三条同时跑，用先加速后收住的 accelerate_decelerate，
+  观感与录屏里的"被吸回播放条"一致。
+-->
 <set xmlns:android="http://schemas.android.com/apk/res/android"
-    android:interpolator="@android:anim/accelerate_interpolator">
+    android:interpolator="@android:anim/accelerate_decelerate_interpolator">
     <translate
         android:fromYDelta="0"
-        android:toYDelta="100%p"
-        android:duration="300" />
+        android:toYDelta="30%p"
+        android:duration="180" />
+    <scale
+        android:fromXScale="1.0"
+        android:toXScale="0.6"
+        android:fromYScale="1.0"
+        android:toYScale="0.6"
+        android:pivotX="30%p"
+        android:pivotY="100%p"
+        android:duration="180" />
+    <alpha
+        android:fromAlpha="1.0"
+        android:toAlpha="0.0"
+        android:duration="180" />
 </set>
