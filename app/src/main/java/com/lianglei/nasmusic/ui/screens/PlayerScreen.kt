@@ -391,6 +391,12 @@ fun PlayerScreen(
     // 默认值让独立 Activity 入口 / 预览保持"完全展开、无变形"的静态行为。
     openProgress: () -> Float = { 1f },
     contentMix: () -> Float = { 0f },
+    // v1.5.66（分支 feature/morph-player）：播放条与播放页是同一个控件时，页面不再画自己的
+    // 标题行和封面（那两样由 MorphPlayerHost 画在上面长大），内容从 morphTopInset 开始往下铺；
+    // 歌词这类重内容等容器长大到能容下它们（p>0.5）再组合，拖动时不白算布局。
+    morphMode: Boolean = false,
+    morphTopInset: Dp = 0.dp,
+    morphLyricsOn: Boolean = true,
 ) {
     val queue by PlayerManager.queue.collectAsStateWithLifecycle()
     val idx by PlayerManager.currentIndex.collectAsStateWithLifecycle()
@@ -863,13 +869,60 @@ fun PlayerScreen(
                             ?.onBackPressedDispatcher?.onBackPressed()
                 },
             )
+        } else if (morphMode) {
+            // v1.5.66（分支）：封面与标题由 MorphPlayerHost 画在上面，这里只铺封面下方的内容。
+            // 进度条 / 播放三键 / 底部操作行固定在容器底部（= 屏幕底部），容器长大时它们不移动、只淡入；
+            // 歌词区占封面与控件之间的剩余高度，同理。
+            Column(
+                Modifier.fillMaxSize()
+                    .systemBarsPadding()
+                    .padding(start = 24.dp, end = 24.dp, top = morphTopInset)
+            ) {
+                Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
+                    if (morphLyricsOn) {
+                        LyricPanelContent(
+                            lrcLines = lrcLines,
+                            lyricSource = lyricSource,
+                            candidates = candidates,
+                            selectedKey = selectedSourceKey,
+                            onlineLoading = onlineLoading,
+                            lyricsLoading = lyricsLoading,
+                            onSelectSource = onSelectSource,
+                            onRefreshOnline = refreshOnlineSources,
+                        )
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                val morphTextAlpha = Modifier.graphicsLayer {
+                    alpha = PlayerPage.contentAlpha(openProgress())
+                }
+                Column(Modifier.fillMaxWidth().then(morphTextAlpha)) {
+                    PlayerProgressRow()
+                    Spacer(Modifier.height(8.dp))
+                    PlayerControlsRow()
+                    Spacer(Modifier.height(12.dp))
+                    PlayerActionRow(
+                        playMode = playMode,
+                        sleepUntil = sleepUntil,
+                        remainingSec = remainingSec,
+                        onSleepClick = {
+                            if (sleepUntil > 0L) { sleepUntil = 0L; remainingSec = 0 }
+                            else { sleepH = 0; sleepM = 0; showSleepDialog = true }
+                        },
+                        onEqualizer = { openSystemEqualizer() },
+                        onOpenQueue = onOpenQueue,
+                        onMore = { showTrackInfo = true },
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
+            }
         } else {
         // v1.5.64：整块内容（不含背景烟雾层）在跟手拖动时绕 (0.16W, 顶边) 缩放——
         // 录屏逐帧反解：面板本身不缩放，缩的只有内容，且横向压缩原点偏左（x≈0.16W）。
         // 点按弹出走 contentMix=0 → 恒等变换，与 v1.5.63 的点按手感一致。
         val contentScaleMod = Modifier.graphicsLayer {
             val mix = contentMix()
-            if (mix <= 0.001f) {
+            if (mix <= 0.001f || morphMode) {
                 scaleX = 1f
                 scaleY = 1f
                 translationY = 0f

@@ -1,0 +1,627 @@
+package com.lianglei.nasmusic.ui
+
+import android.app.Activity
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearOutSlowInEasing
+import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.QueueMusic
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import coil.compose.AsyncImage
+import com.lianglei.nasmusic.R
+import com.lianglei.nasmusic.data.FnApi
+import com.lianglei.nasmusic.player.PlayMode
+import com.lianglei.nasmusic.data.Song
+import com.lianglei.nasmusic.player.PlayerManager
+import com.lianglei.nasmusic.ui.screens.PlayerScreen
+import com.lianglei.nasmusic.ui.screens.QueueScreen
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+/**
+ * v1.5.66（分支 feature/morph-player）：**播放条与播放页是同一个控件**。
+ *
+ * 前几版是"两个东西 + 一段变换"：播放条在首页画一份、播放页是另一个整屏浮层，再用
+ * translationY / scale 把它"变"成播放条的样子。曲线再准，用户看到的仍是两次布局、
+ * 两个封面在交班，所以总有切换感。
+ *
+ * 这一版只留一个容器：
+ *  - 容器底边钉在屏幕底部，高度 = lerp(56dp, 屏高, p)，p 由手指拖动或点按动画驱动；
+ *  - 容器里只画**一张封面**，x / y / 边长直接由 p 插值（播放条 40dp → 页面整块方图）；
+ *  - 标题、歌手也是同一份节点，位置从"封面右边"连续挪到"封面下边"，字号 14sp → 20sp；
+ *  - 歌词、进度条、播放三键、底部操作行全都是播放页自己的节点，铺在封面下方，
+ *    容器长到能容下它们时才露出来（p>0.5），位置从没换过。
+ *
+ * 拖动过程中没有任何东西"从下面盖上来"：是一个盒子在长大，里面的封面按同一节奏长大。
+ */
+internal object MorphSpec {
+    val BarHeight = 56.dp
+    val BarCover = 40.dp
+    val BarPad = 12.dp
+    val BarCoverRadius = 6.dp
+    val PagePad = 24.dp
+    val PageTopGap = 8.dp
+    val PageCoverRadius = 12.dp
+    /** 封面底部到歌词区顶部：标题 20sp + 4dp + 歌手 13sp + 上下间距 */
+    val TitleBlock = 82.dp
+    const val TitleBarSp = 14f
+    const val TitlePageSp = 20f
+    const val ArtistBarSp = 12f
+    const val ArtistPageSp = 13f
+}
+
+// 播放条横滑切歌的节奏：与 HomeRoot 里的 MiniPlayer 完全一致（v1.5.60 按录屏调的）
+private const val SWIPE_COMMIT_FRACTION = 0.26f
+private const val SWIPE_FLING_VELOCITY = 1100f
+private const val SWIPE_EXIT_MS = 120
+private const val SWIPE_ENTER_MS = 260
+private const val SWIPE_ENTER_FRACTION = 0.16f
+private const val SWIPE_HINT_LEAD = 1.55f
+private const val SWIPE_HINT_START = 0.55f
+private const val SWIPE_EDGE_LIMIT = 0.18f
+private const val COVER_FADE_MS = 220
+
+@Composable
+internal fun MorphPlayerHost() {
+    val scope = rememberCoroutineScope()
+    LaunchedEffect(scope) { PlayerPage.attach(scope) }
+
+    val queue by PlayerManager.queue.collectAsStateWithLifecycle()
+    val currentIndex by PlayerManager.currentIndex.collectAsStateWithLifecycle()
+    val isPlaying by PlayerManager.isPlaying.collectAsStateWithLifecycle()
+    val buffering by PlayerManager.buffering.collectAsStateWithLifecycle()
+    val song = queue.getOrNull(currentIndex)
+    val playMode by PlayerManager.playMode.collectAsStateWithLifecycle()
+
+    val density = LocalDensity.current
+    val cfg = LocalConfiguration.current
+    val screenW = with(density) { cfg.screenWidthDp.dp.toPx() }
+    val screenH = with(density) { cfg.screenHeightDp.dp.toPx() }
+    val oneDp = density.density
+    val barH = with(density) { MorphSpec.BarHeight.toPx() }
+    val barCover = with(density) { MorphSpec.BarCover.toPx() }
+    val barPad = with(density) { MorphSpec.BarPad.toPx() }
+    val pagePad = with(density) { MorphSpec.PagePad.toPx() }
+    val pageTopGap = with(density) { MorphSpec.PageTopGap.toPx() }
+    val titleBlockPx = with(density) { MorphSpec.TitleBlock.toPx() }
+    val statusTop = WindowInsets.statusBars.getTop(density).toFloat()
+    val pageCover = (screenW - pagePad * 2f).coerceAtLeast(1f)
+    val pageCoverTop = statusTop + pageTopGap
+    // 页面内容从"封面底部 + 标题块"开始；按最终几何算（比拖动中途的封面更大，不会叠上去）
+    val morphInset: Dp = with(density) {
+        ((pageCoverTop + pageCover + titleBlockPx) / density.density).dp
+    }
+
+    // 进度 = 手指位移 / 屏高，与录屏量测的 1:1 跟手一致
+    LaunchedEffect(screenH) { if (screenH > 0f) PlayerPage.heightPx = screenH }
+
+    // 这些阈值只在跨越时翻转一次，拖动过程不触发重组
+    val pageOn by remember { derivedStateOf { PlayerPage.visible || PlayerPage.progress > 0.02f } }
+    val lyricsOn by remember { derivedStateOf { PlayerPage.progress > 0.5f } }
+    val barButtonsOn by remember { derivedStateOf { PlayerPage.progress < 0.16f } }
+    val blocking = PlayerPage.blocking
+
+    val ctx = LocalContext.current
+    val activity = ctx as? Activity
+    // 播放页是深色底：它可见时状态栏图标必须是白的（首页白天主题是深色图标）
+    LaunchedEffect(PlayerPage.visible) {
+        val w = activity?.window ?: return@LaunchedEffect
+        WindowInsetsControllerCompat(w, w.decorView).isAppearanceLightStatusBars = !PlayerPage.visible
+    }
+    DisposableEffect(Unit) {
+        onDispose {
+            val w = activity?.window ?: return@onDispose
+            WindowInsetsControllerCompat(w, w.decorView).isAppearanceLightStatusBars = true
+        }
+    }
+
+    BackHandler(enabled = PlayerPage.visible) {
+        if (PlayerPage.showQueue) PlayerPage.showQueue = false else PlayerPage.close()
+    }
+
+    val barColor = MaterialTheme.colorScheme.surface
+    val onBar = MaterialTheme.colorScheme.onSurface
+    val titleColor = Color.White
+    val artistColor = Color.White.copy(alpha = 0.62f)
+
+    // 横滑切歌的跟手位移（只在 p≈0 时接管）
+    val swipeScope = rememberCoroutineScope()
+    var dragPx by remember { mutableFloatStateOf(0f) }
+    var slotW by remember { mutableFloatStateOf(0f) }
+    var swapJob by remember { mutableStateOf<Job?>(null) }
+    var hintOn by remember { mutableStateOf(false) }
+    val tracker = remember { VelocityTracker() }
+    val canNext = queue.isNotEmpty() && currentIndex >= 0 &&
+            (playMode != PlayMode.SEQUENTIAL || currentIndex < queue.lastIndex)
+    val canPrev = queue.isNotEmpty() &&
+            (playMode != PlayMode.SEQUENTIAL || currentIndex > 0)
+
+    fun keyNow(): String {
+        val q = PlayerManager.queue.value
+        val s = q.getOrNull(PlayerManager.currentIndex.value) ?: return ""
+        return "${s.id}|${s.title}|${s.artist}"
+    }
+
+    fun settleBack() {
+        swapJob?.cancel()
+        swapJob = swipeScope.launch {
+            animate(dragPx, 0f, animationSpec = tween(SWIPE_ENTER_MS, easing = FastOutSlowInEasing)) { v, _ ->
+                dragPx = v
+            }
+            hintOn = false
+        }
+    }
+
+    fun commit(dir: Int) {
+        swapJob?.cancel()
+        swapJob = swipeScope.launch {
+            val w = slotW.coerceAtLeast(1f)
+            animate(dragPx, dir * w, animationSpec = tween(SWIPE_EXIT_MS, easing = LinearOutSlowInEasing)) { v, _ ->
+                dragPx = v
+            }
+            hintOn = false
+            val old = keyNow()
+            val switched = if (dir < 0) PlayerManager.nextTrack() else PlayerManager.prevTrack()
+            if (!switched) {
+                animate(dragPx, 0f, animationSpec = tween(SWIPE_ENTER_MS, easing = FastOutSlowInEasing)) { v, _ ->
+                    dragPx = v
+                }
+                return@launch
+            }
+            withTimeoutOrNull(1200L) {
+                while (keyNow() == old) delay(16)
+            }
+            dragPx = dir * w * SWIPE_ENTER_FRACTION
+            animate(dragPx, 0f, animationSpec = tween(SWIPE_ENTER_MS, easing = FastOutSlowInEasing)) { v, _ ->
+                dragPx = v
+            }
+        }
+    }
+
+    Box(Modifier.fillMaxSize()) {
+        // 1) 吞掉落在空白处的点击：播放页开着时不能在首页列表上点歌
+        if (blocking) {
+            Box(Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures { } })
+        }
+
+        // 2) 唯一的容器：底边钉住屏幕底部，高度随 p 长大
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .align(Alignment.BottomCenter)
+                .layout { measurable, c ->
+                    val p = PlayerPage.progress.coerceIn(0f, 1f)
+                    val w = c.maxWidth.coerceAtLeast(0)
+                    val full = if (c.maxHeight == Constraints.Infinity) screenH.roundToInt() else c.maxHeight
+                    if (PlayerPage.heightPx <= 0f) PlayerPage.heightPx = full.toFloat()
+                    val h = (barH + (full - barH) * p).roundToInt().coerceAtLeast(1)
+                    val ph = measurable.measure(Constraints.fixed(w, h))
+                    layout(w, h) { ph.place(0, 0) }
+                }
+                .clipToBounds()
+                .drawBehind {
+                    // 这块面永远是实心的：播放页自己的底色只是"洗"在它上面（p≈0.28 才盖实），
+                    // 所以往上拉的过程中不会透出首页列表
+                    drawRect(barColor)
+                }
+                // 按下就把播放页组合出来（进度 0、看不见）：拖开/点开时不会卡在"首帧还没画出来"
+                .pointerInput(Unit) {
+                    awaitPointerEventScope {
+                        awaitFirstDown(requireUnconsumed = false)
+                        PlayerPage.prewarm()
+                    }
+                }
+                // 竖向拖动：p≈0 时往上拉开页、页开着时往下拖收起
+                .pointerInput(Unit) {
+                    val vt = VelocityTracker()
+                    var active = false
+                    detectVerticalDragGestures(
+                        onDragStart = { off ->
+                            active = !PlayerPage.showQueue
+                            if (active) {
+                                PlayerPage.dragBegin(screenH)
+                                vt.resetTracking()
+                                vt.addPosition(0, off)
+                            }
+                        },
+                        onVerticalDrag = { change, dy ->
+                            if (active) {
+                                change.consume()
+                                vt.addPosition(change.uptimeMillis, change.position)
+                                PlayerPage.dragBy(dy)
+                            }
+                        },
+                        onDragEnd = {
+                            if (active) {
+                                val vy = runCatching { vt.calculateVelocity().y }.getOrDefault(0f)
+                                PlayerPage.dragEnd(vy)
+                            }
+                            active = false
+                        },
+                        onDragCancel = {
+                            if (active) PlayerPage.abortDrag()
+                            active = false
+                        }
+                    )
+                }
+                // 横滑切歌：只有播放条状态（p≈0）接管，页面开着时不抢歌词/进度条的手势
+                .pointerInput(canNext, canPrev) {
+                    var started = false
+                    detectHorizontalDragGestures(
+                        onDragStart = {
+                            started = PlayerPage.progress < 0.02f
+                            if (started) {
+                                swapJob?.cancel()
+                                swapJob = null
+                                tracker.resetTracking()
+                                hintOn = true
+                            }
+                        },
+                        onHorizontalDrag = { change, delta ->
+                            if (!started) return@detectHorizontalDragGestures
+                            change.consume()
+                            tracker.addPosition(change.uptimeMillis, change.position)
+                            val w = slotW.coerceAtLeast(1f)
+                            var next = dragPx + delta
+                            if (next < 0f && !canNext) next = next.coerceAtLeast(-w * SWIPE_EDGE_LIMIT)
+                            if (next > 0f && !canPrev) next = next.coerceAtMost(w * SWIPE_EDGE_LIMIT)
+                            dragPx = next.coerceIn(-w * 1.2f, w * 1.2f)
+                        },
+                        onDragEnd = {
+                            if (!started) return@detectHorizontalDragGestures
+                            val w = slotW.coerceAtLeast(1f)
+                            val vx = runCatching { tracker.calculateVelocity().x }.getOrDefault(0f)
+                            val passed = w * SWIPE_COMMIT_FRACTION
+                            val flung = abs(vx) >= SWIPE_FLING_VELOCITY && abs(dragPx) > w * 0.04f
+                            when {
+                                dragPx < 0f && canNext && (dragPx <= -passed || (flung && vx < 0f)) -> commit(-1)
+                                dragPx > 0f && canPrev && (dragPx >= passed || (flung && vx > 0f)) -> commit(1)
+                                else -> settleBack()
+                            }
+                            started = false
+                        },
+                        onDragCancel = {
+                            if (started) settleBack()
+                            started = false
+                        }
+                    )
+                }
+                // 点一下播放条 = 打开播放页（页面开着时这里不当"点空白收起"）
+                .pointerInput(Unit) {
+                    detectTapGestures {
+                        if (PlayerPage.progress < 0.05f) PlayerPage.openFromTap()
+                    }
+                }
+        ) {
+            // 2.1 播放页内容：歌词 / 进度条 / 播放三键 / 底部操作行（都是页面自己的节点）
+            if (pageOn) {
+                PlayerScreen(
+                    onOpenQueue = { PlayerPage.showQueue = true },
+                    backgroundRunning = blocking,
+                    onClose = { PlayerPage.close() },
+                    openProgress = { PlayerPage.progress },
+                    contentMix = { 1f },   // 文字层按进度淡入；缩放被 morphMode 关掉
+                    morphMode = true,
+                    morphTopInset = morphInset,
+                    morphLyricsOn = lyricsOn,
+                )
+            }
+
+            // 2.2 唯一那张封面
+            MorphCover(
+                song = song,
+                barH = barH,
+                barCover = barCover,
+                barPad = barPad,
+                pagePad = pagePad,
+                pageTop = pageCoverTop,
+            )
+
+            // 2.3 标题 / 歌手
+            MorphTitle(
+                song = song,
+                barH = barH,
+                barCover = barCover,
+                barPad = barPad,
+                pagePad = pagePad,
+                pageTop = pageCoverTop,
+                oneDp = oneDp,
+                titleColor = titleColor,
+                artistColor = artistColor,
+                dragPx = dragPx,
+                onWidth = { slotW = it },
+            )
+
+            // 2.4 播放条右侧两个按钮：只在播放条状态存在
+            if (barButtonsOn) {
+                Row(
+                    Modifier.align(Alignment.TopEnd).graphicsLayer {
+                        alpha = (1f - PlayerPage.bgAlphaOf(PlayerPage.progress.coerceIn(0f, 1f))).coerceIn(0f, 1f)
+                    },
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (buffering) {
+                        CircularProgressIndicator(modifier = Modifier.size(24.dp), strokeWidth = 2.dp)
+                    } else {
+                        IconButton(onClick = { PlayerManager.togglePlayPause() }) {
+                            Icon(
+                                if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                                contentDescription = null,
+                                tint = onBar,
+                                modifier = Modifier.size(28.dp)
+                            )
+                        }
+                    }
+                    IconButton(onClick = { PlayerPage.openFromTap(showQueuePage = true) }) {
+                        Icon(Icons.Filled.QueueMusic, contentDescription = null, tint = onBar)
+                    }
+                }
+            }
+
+            // 2.5 收起按钮：和页面内容一起淡入
+            if (pageOn) {
+                IconButton(
+                    onClick = { PlayerPage.close() },
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .layout { measurable, c ->
+                            val ph = measurable.measure(c)
+                            layout(ph.width, ph.height) {
+                                ph.place(0, (statusTop + pageTopGap).roundToInt())
+                            }
+                        }
+                        .graphicsLayer { alpha = PlayerPage.contentAlpha(PlayerPage.progress) }
+                ) {
+                    Icon(
+                        Icons.Filled.KeyboardArrowDown, contentDescription = null,
+                        tint = Color.White.copy(alpha = 0.92f)
+                    )
+                }
+            }
+
+        }
+        // 3) 队列页：整屏浮层（从播放条直接开队列时容器还很矮，塞在容器里会被裁掉）
+        val queueSlide = remember { Animatable(1f) }
+        LaunchedEffect(PlayerPage.showQueue) {
+            if (PlayerPage.showQueue) queueSlide.animateTo(0f, tween(280))
+            else queueSlide.animateTo(1f, tween(280))
+        }
+        if (PlayerPage.showQueue || queueSlide.value < 1f) {
+            Box(
+                Modifier.fillMaxSize().graphicsLayer { translationY = queueSlide.value * size.height }
+            ) {
+                QueueScreen(onClose = { PlayerPage.showQueue = false })
+            }
+        }
+    }
+}
+
+/**
+ * 同一个封面节点：播放条 40dp 的小方图 → 页面整块方图。
+ * x / y / 边长都在 layout 阶段读 progress（不重组），宽度取父约束，跟手只重排这一个节点。
+ */
+@Composable
+private fun MorphCover(
+    song: Song?,
+    barH: Float,
+    barCover: Float,
+    barPad: Float,
+    pagePad: Float,
+    pageTop: Float,
+) {
+    // 换歌时原地交叉溶解（不位移、不缩放），与播放条原来的处理一致
+    val key = song?.let { "${it.id}|${it.coverId}|${it.albumId}" } ?: ""
+    var shownKey by remember { mutableStateOf(key) }
+    var shown by remember { mutableStateOf(song) }
+    var previous by remember { mutableStateOf<Song?>(null) }
+    val fade = remember { Animatable(1f) }
+    LaunchedEffect(key) {
+        if (key == shownKey) {
+            if (shown == null && song != null) shown = song
+            return@LaunchedEffect
+        }
+        if (key.isEmpty()) {
+            previous = null; shown = null; shownKey = ""; return@LaunchedEffect
+        }
+        previous = shown
+        shown = song
+        shownKey = key
+        fade.snapTo(0f)
+        fade.animateTo(1f, tween(COVER_FADE_MS))
+        previous = null
+    }
+    fun modelOf(x: Song?): Any? = x?.let {
+        if (it.coverId.isNotEmpty()) FnApi.coverUrl(it.coverId)
+        else "content://media/external/audio/albumart/${it.albumId}"
+    }
+    // 外层只负责摆放（自身高度只有播放条那么高，图是画到框外面的）；
+    // 圆角 + 裁切必须落在内层——内层的尺寸正好等于当前封面矩形
+    Box(
+        Modifier.layout { measurable, c ->
+            val e = PlayerPage.contentScaleOf(PlayerPage.progress.coerceIn(0f, 1f))
+            val w = c.maxWidth.toFloat()
+            val pageSide = (w - pagePad * 2f).coerceAtLeast(1f)
+            val side = barCover + (pageSide - barCover) * e
+            val x = barPad + (pagePad - barPad) * e
+            val barY = (barH - barCover) / 2f
+            val y = barY + (pageTop - barY) * e
+            val px = side.roundToInt().coerceAtLeast(1)
+            val ph = measurable.measure(Constraints.fixed(px, px))
+            layout(c.maxWidth, barH.roundToInt()) {
+                ph.place(x.roundToInt(), y.roundToInt())
+            }
+        }
+    ) {
+        Box(
+            Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    val e = PlayerPage.contentScaleOf(PlayerPage.progress.coerceIn(0f, 1f))
+                    shape = RoundedCornerShape(
+                        MorphSpec.BarCoverRadius + (MorphSpec.PageCoverRadius - MorphSpec.BarCoverRadius) * e
+                    )
+                    clip = true
+                }
+        ) {
+            modelOf(previous)?.let {
+                AsyncImage(
+                    model = it, contentDescription = null, contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+            AsyncImage(
+                model = modelOf(shown),
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize().graphicsLayer { alpha = fade.value }
+            )
+        }
+    }
+}
+
+/**
+ * 同一个标题 / 歌手节点：位置从播放条里（封面右边）连续挪到页面里（封面下边），字号同步变大。
+ * 位置在 layout 阶段读 progress；字号按 1sp 量化，一次完整拖动最多重组七八次。
+ */
+@Composable
+private fun MorphTitle(
+    song: Song?,
+    barH: Float,
+    barCover: Float,
+    barPad: Float,
+    pagePad: Float,
+    pageTop: Float,
+    oneDp: Float,
+    titleColor: Color,
+    artistColor: Color,
+    dragPx: Float,
+    onWidth: (Float) -> Unit,
+) {
+    val titleSp by remember {
+        derivedStateOf {
+            val e = PlayerPage.contentScaleOf(PlayerPage.progress.coerceIn(0f, 1f))
+            (MorphSpec.TitleBarSp + (MorphSpec.TitlePageSp - MorphSpec.TitleBarSp) * e).roundToInt()
+        }
+    }
+    val artistSp by remember {
+        derivedStateOf {
+            val e = PlayerPage.contentScaleOf(PlayerPage.progress.coerceIn(0f, 1f))
+            (MorphSpec.ArtistBarSp + (MorphSpec.ArtistPageSp - MorphSpec.ArtistBarSp) * e).roundToInt()
+        }
+    }
+    val barTextX = barPad + barCover + 12f * oneDp
+    Box(
+        Modifier.layout { measurable, c ->
+            val e = PlayerPage.contentScaleOf(PlayerPage.progress.coerceIn(0f, 1f))
+            val fullW = c.maxWidth.toFloat()
+            val pageTextW = (fullW - pagePad * 2f).coerceAtLeast(1f)
+            val barTextW = (fullW - barTextX - 108f * oneDp).coerceAtLeast(1f)  // 右侧让出两个按钮
+            val w = barTextW + (pageTextW - barTextW) * e
+            val maxH = if (c.maxHeight == Constraints.Infinity) 400 else c.maxHeight
+            val ph = measurable.measure(
+                Constraints(
+                    minWidth = w.roundToInt(), maxWidth = w.roundToInt(),
+                    minHeight = 0, maxHeight = maxH
+                )
+            )
+            val x = barTextX + (pagePad - barTextX) * e
+            val barY = (barH - ph.height) / 2f
+            // 页面态：标题贴在这张封面下边（封面跟着 e 长大，标题就跟着往下走）
+            val pageSide = (fullW - pagePad * 2f).coerceAtLeast(1f)
+            val y = barY + ((pageTop + pageSide + 12f * oneDp) - barY) * e
+            onWidth(pageTextW)
+            layout(c.maxWidth, barH.roundToInt()) {
+                ph.place(x.roundToInt(), y.roundToInt())
+            }
+        }
+    ) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .graphicsLayer {
+                    // 横滑切歌只属于播放条状态
+                    translationX = if (PlayerPage.progress > 0.02f) 0f else dragPx
+                }
+        ) {
+            Text(
+                song?.title ?: "未在播放",
+                color = titleColor,
+                fontWeight = FontWeight.SemiBold,
+                fontSize = titleSp.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                song?.artist ?: "—",
+                color = artistColor,
+                fontSize = artistSp.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}

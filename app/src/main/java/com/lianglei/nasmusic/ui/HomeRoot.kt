@@ -268,10 +268,10 @@ fun HomeRoot() {
 
     // v1.5.18 固定播放条：迷你播放条画在抽屉层之上（页面被推开时它不跟着走），
     // 全局只有这一份，抽屉开合/页面切换都影响不到它的位置。
-    HomeMiniPlayer(context, Modifier.align(Alignment.BottomCenter).fillMaxWidth())
-
-    // v1.5.63 播放页浮层：盖在抽屉、列表与播放条之上
-    PlayerPageOverlay()
+    // v1.5.66（分支 feature/morph-player）：播放条与播放页是同一个控件——
+    // 底边钉在屏幕底部的一个容器，高度随拖动长大，封面/标题在里面同比例长大；
+    // 原来「播放条 + 独立播放页浮层」的两份实现在这个分支上不再参与手机布局。
+    MorphPlayerHost()
     }
 }
 
