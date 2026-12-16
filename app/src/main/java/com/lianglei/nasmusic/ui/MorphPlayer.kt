@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.shape.CornerSize
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Pause
@@ -49,6 +50,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.pointer.pointerInput
@@ -169,6 +172,16 @@ internal fun MorphPlayerHost() {
     else with(density) { MorphSpec.PageBottomFallback.toPx() }
     // 只给横滑切歌的位移距离用（真正的排版宽度在各自的 layout 里按父约束算）
     val textSlotW = (screenW - (barPad + barCover + barGap) - barButtons - barPad).coerceAtLeast(1f)
+
+    // 播放页里封面所在那块区域的上下边界（屏幕坐标）：标题行下沿 → 底部控件上沿。
+    // 封面在所有进度下都只在这条"屏幕坐标"的线上插值，跟容器长多高无关
+    val pageCenterTop = statusTop + pageTopPad + pageTitleRow + pageRowGap
+    val pageCenterBottom = (screenH - navBottom - pageRowGap - bottomBlock - pageRowGap)
+        .coerceAtLeast(pageCenterTop + 1f)
+    val pageSide = min((screenW - pagePad * 2f).coerceAtLeast(1f), pageCenterBottom - pageCenterTop)
+    val pageCy = (pageCenterTop + pageCenterBottom) / 2f
+    val coverRadiusStart = with(density) { MorphSpec.BarCoverRadius.toPx() }
+    val coverRadiusEnd = with(density) { MorphSpec.PageCoverRadius.toPx() }
 
     LaunchedEffect(screenH) { if (screenH > 0f) PlayerPage.heightPx = screenH }
 
@@ -390,13 +403,10 @@ internal fun MorphPlayerHost() {
                 barH = barH,
                 barPad = barPad,
                 barCover = barCover,
-                pagePad = pagePad,
-                statusTop = statusTop,
-                pageTopPad = pageTopPad,
-                pageTitleRow = pageTitleRow,
-                pageRowGap = pageRowGap,
-                navBottom = navBottom,
-                bottomBlock = bottomBlock,
+                pageSide = pageSide,
+                pageCy = pageCy,
+                radiusStart = coverRadiusStart,
+                radiusEnd = coverRadiusEnd,
             )
 
             // 2.3 唯一那份标题 / 歌手：从"封面右边"长到"页面顶部"
@@ -476,13 +486,10 @@ private fun MorphCover(
     barH: Float,
     barPad: Float,
     barCover: Float,
-    pagePad: Float,
-    statusTop: Float,
-    pageTopPad: Float,
-    pageTitleRow: Float,
-    pageRowGap: Float,
-    navBottom: Float,
-    bottomBlock: Float,
+    pageSide: Float,
+    pageCy: Float,
+    radiusStart: Float,
+    radiusEnd: Float,
 ) {
     // 换歌时原地交叉溶解（不位移、不缩放），与播放条原来的处理一致
     val key = song?.let { "${it.id}|${it.coverId}|${it.albumId}" } ?: ""
@@ -509,31 +516,28 @@ private fun MorphCover(
         if (it.coverId.isNotEmpty()) FnApi.coverUrl(it.coverId)
         else "content://media/external/audio/albumart/${it.albumId}"
     }
-    // 节点铺满整个容器，封面只是被摆到 (x,y)；圆角 + 裁切落在内层，
-    // 内层尺寸正好等于当前封面矩形，圆角不会跟着容器变形
+    // 画布恒为「页面尺寸」，播放条上的小图靠 graphicsLayer 等比缩小：
+    // 这样封面只按页面尺寸解码一次（放大后再采样会糊，缩小不会）。
+    // 位置按"播放条里的原位 → 页面里的目标位"插值，参数与缩放系数 e 完全一致，
+    // 也就是录屏反解出的 s = 1-(1-p)^1.8 那套：拖动时封面边走边长大，不会先沉到底再往上跑。
     Box(
         Modifier.layout { measurable, c ->
-            val e = PlayerPage.contentScaleOf(PlayerPage.progress.coerceIn(0f, 1f))
+            val p = PlayerPage.progress.coerceIn(0f, 1f)
+            val e = PlayerPage.contentScaleOf(p)
             val h = c.maxHeight.toFloat()
             val w = c.maxWidth.toFloat()
-            val full = if (PlayerPage.fullHeightPx > 0f) PlayerPage.fullHeightPx else h
-            // 页面态：封面居中在"标题行下 → 底部控件上"那块区域里（与 PlayerScreen 的排版一致）
-            val pagerTop = statusTop + pageTopPad + pageTitleRow + pageRowGap
-            val pagerBottom = (full - navBottom - pageRowGap - bottomBlock - pageRowGap)
-                .coerceAtLeast(pagerTop + 1f)
-            val pageSide = min((w - pagePad * 2f).coerceAtLeast(1f), pagerBottom - pagerTop)
-            val pageCx = w / 2f
-            val pageCy = (pagerTop + pagerBottom) / 2f
-            // 播放条态：贴在这块面的最下面一条（容器底边 = 屏幕底边）
-            val barX = barPad
-            val barY = h - barH + (barH - barCover) / 2f
-            val side = barCover + (pageSide - barCover) * e
-            val x = barX + (pageCx - side / 2f - barX) * e
-            val y = barY + (pageCy - side / 2f - barY) * e
-            val px = side.roundToInt().coerceAtLeast(1)
+            // 横向：播放条封面中线 → 屏幕水平中线
+            val barCx = barPad + barCover / 2f
+            val cx = barCx + (w / 2f - barCx) * e
+            // 纵向：播放条里那条中线 → 页面里封面区域的中线。
+            // p=0 时容器高度正好是播放条高度，所以播放条中线在容器坐标里就是 barH/2，
+            // 这里的基准都是"容器自身的坐标"，不掺屏幕坐标，跟着容器一起长
+            val barCy = barH / 2f
+            val cy = barCy + (pageCy - barCy) * e
+            val px = pageSide.roundToInt().coerceAtLeast(1)
             val ph = measurable.measure(Constraints.fixed(px, px))
             layout(w.roundToInt(), h.roundToInt()) {
-                ph.place(x.roundToInt(), y.roundToInt())
+                ph.place((cx - pageSide / 2f).roundToInt(), (cy - pageSide / 2f).roundToInt())
             }
         }
     ) {
@@ -542,8 +546,14 @@ private fun MorphCover(
                 .fillMaxSize()
                 .graphicsLayer {
                     val e = PlayerPage.contentScaleOf(PlayerPage.progress.coerceIn(0f, 1f))
+                    val side = barCover + (pageSide - barCover) * e
+                    val s = (side / pageSide).coerceIn(0.02f, 1f)
+                    scaleX = s
+                    scaleY = s
+                    transformOrigin = TransformOrigin(0.5f, 0.5f)
+                    // 视觉圆角 6dp → 12dp；图层被缩小了，半径要按同一比例放大回来
                     shape = RoundedCornerShape(
-                        MorphSpec.BarCoverRadius + (MorphSpec.PageCoverRadius - MorphSpec.BarCoverRadius) * e
+                        CornerSize((radiusStart + (radiusEnd - radiusStart) * e) / s)
                     )
                     clip = true
                     // 播放页里左滑封面时，外面这张封面跟着滑走（歌词从右边进来）
@@ -553,6 +563,8 @@ private fun MorphCover(
             previous?.let {
                 AsyncImage(
                     model = modelOf(it), contentDescription = null, contentScale = ContentScale.Crop,
+                    // 大幅缩小时用 mipmap 采样，播放条上的小图不会闪/毛
+                    filterQuality = FilterQuality.Medium,
                     modifier = Modifier.fillMaxSize()
                 )
             }
@@ -560,6 +572,7 @@ private fun MorphCover(
                 model = modelOf(shown),
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
+                filterQuality = FilterQuality.Medium,
                 modifier = Modifier.fillMaxSize().graphicsLayer { alpha = fade.value }
             )
         }
@@ -631,8 +644,11 @@ private fun MorphTitle(
                     maxHeight = h.roundToInt().coerceAtLeast(1)
                 )
             )
-            // 两个"条带"的顶边按同一个 e 插值：播放条那条在容器最下面，页面那条在状态栏下面
-            val barTop = h - barH
+            // 两个"条带"的顶边按同一个 e 插值，基准都是容器自身的坐标：
+            // 播放条那条在 p=0 时正好是容器顶边（0），页面那条是状态栏下面那个常量，
+            // p=1 时容器就是整屏，两者同坐标。这样拖动中标题一直贴着"露出来的那条边"往上走，
+            // 不会先沉到底部再往上跑。
+            val barTop = 0f
             val pageTop = statusTop + pageTopPad
             val bandTop = barTop + (pageTop - barTop) * e
             val x = barTextX + (pagePad - barTextX) * e
