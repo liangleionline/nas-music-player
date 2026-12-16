@@ -813,6 +813,9 @@ private fun MiniPlayer(
     var dragPx by remember { mutableFloatStateOf(0f) }
     var slotW by remember { mutableFloatStateOf(0f) }
     var swapJob by remember { mutableStateOf<Job?>(null) }
+    // 「下一首 / 上一首」提示只在手在屏上（含补齐滑出的那一下）时显示，
+    // 入场阶段不能再亮起来，否则新标题滑入时会闪一下提示。
+    var hintOn by remember { mutableStateOf(false) }
 
     fun width() = slotW.coerceAtLeast(1f)
 
@@ -827,6 +830,7 @@ private fun MiniPlayer(
         swapJob?.cancel()
         swapJob = scope.launch {
             animate(dragPx, target, animationSpec = spec) { value, _ -> dragPx = value }
+            hintOn = false
         }
     }
 
@@ -843,6 +847,7 @@ private fun MiniPlayer(
             animate(dragPx, dir * w, animationSpec = tween(MINI_SWIPE_EXIT_MS, easing = LinearOutSlowInEasing)) { v, _ ->
                 dragPx = v
             }
+            hintOn = false
             // 2) 切歌：音频立刻走，视觉等新歌信息到位
             val oldKey = currentKeyNow()
             val switched = if (dir < 0) PlayerManager.nextTrack() else PlayerManager.prevTrack()
@@ -874,6 +879,7 @@ private fun MiniPlayer(
                             swapJob?.cancel()
                             swapJob = null
                             tracker.resetTracking()
+                            hintOn = true
                         },
                         onHorizontalDrag = { change, delta ->
                             change.consume()
@@ -934,7 +940,7 @@ private fun MiniPlayer(
                         val d = dragPx
                         val w = if (slotW <= 0f) 1f else slotW
                         translationX = MINI_SWIPE_HINT_LEAD * d + w * MINI_SWIPE_HINT_START
-                        alpha = if (d < 0f) (abs(d) / (w * 0.12f)).coerceIn(0f, 1f) else 0f
+                        alpha = if (hintOn && d < 0f) (abs(d) / (w * 0.12f)).coerceIn(0f, 1f) else 0f
                     }
                 )
                 Text(
@@ -945,7 +951,7 @@ private fun MiniPlayer(
                         val d = dragPx
                         val w = if (slotW <= 0f) 1f else slotW
                         translationX = MINI_SWIPE_HINT_LEAD * d - w * MINI_SWIPE_HINT_START
-                        alpha = if (d > 0f) (abs(d) / (w * 0.12f)).coerceIn(0f, 1f) else 0f
+                        alpha = if (hintOn && d > 0f) (abs(d) / (w * 0.12f)).coerceIn(0f, 1f) else 0f
                     }
                 )
             }
