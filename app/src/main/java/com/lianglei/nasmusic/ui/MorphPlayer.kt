@@ -254,7 +254,15 @@ internal fun MorphPlayerHost() {
         }
     }
 
-    BackHandler(enabled = PlayerPage.visible) {
+    // 返回键只在播放页真的露出来了才接管。
+    // v1.5.71：原来判的是 PlayerPage.visible —— 这个状态为了复用组合，收起后还要滞留 1.5s，
+    // 而且每次 close() 都会把滞留计时重排一遍。于是收起后按返回会被这里吃掉：既收不到首页
+    // "再按一次退出"的 Toast，也退不出去；连按返回等于反复重排 1.5s，永远退不出去。
+    // 现在只认"有进度 / 队列页开着"，播放条状态下返回键完全交还给首页。
+    val backIntercept by remember {
+        derivedStateOf { PlayerPage.showQueue || PlayerPage.progress > 0.005f }
+    }
+    BackHandler(enabled = backIntercept) {
         if (PlayerPage.showQueue) PlayerPage.showQueue = false else PlayerPage.close()
     }
 

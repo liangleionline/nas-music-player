@@ -276,7 +276,12 @@ internal object PlayerPage {
         idleJob?.cancel()
         idleJob = scope?.launch {
             delay(1500)
-            if (progress <= 0.001f) visible = false
+            if (progress <= 0.001f) {
+                visible = false
+                // v1.5.71：拖动收起后 scaleMix 一直留在 1，[prewarm] 里"按下没动就释放"的
+                // 条件（scaleMix == 0）就永远不成立 → 页面白驮着不释放。这里一并归零。
+                scaleMix = 0f
+            }
         }
     }
 
