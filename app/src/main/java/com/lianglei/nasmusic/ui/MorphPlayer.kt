@@ -49,6 +49,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.TransformOrigin
@@ -117,6 +119,19 @@ internal object MorphSpec {
     val PageCoverRadius = 12.dp
     /** 顶部标题行右侧的投屏图标 + 12dp 间隔 */
     val PageTitleRight = 38.dp
+
+    // ---------------- 平板横屏双栏播放页（PlayerWideContent 的原排版，只用来算 morph 的目标几何） ----------------
+    /** 左栏封面的四周留白 */
+    val WidePagePad = 32.dp
+    /** 右栏内边距：start 16 / end 28 / top 12（与 PlayerWideContent 一致） */
+    val WideTitlePadStart = 16.dp
+    val WideTitlePadEnd = 28.dp
+    val WideTitlePadTop = 12.dp
+    /** 右栏标题右侧还有一个 48dp 的 MoreVert */
+    val WideTitleIcon = 48.dp
+    val WideCoverRadius = 16.dp
+    const val WideTitleSp = 30f
+    const val WideArtistSp = 16f
     /** 播放页底部那排控件的高度估值（真实值由 PlayerScreen 量出来回填）
      *  v1.5.69：188dp → 205dp。按 720×1568 录屏量出来，页面态封面中心 y=652px 反解得这排约 205dp；
      *  旧估值小了 17dp，会让第一次拖动（还没量到真值）时封面终点偏高约 17dp。 */
@@ -168,11 +183,16 @@ internal fun MorphPlayerHost() {
     val pageTitleRight = with(density) { MorphSpec.PageTitleRight.toPx() }
     val statusTop = WindowInsets.statusBars.getTop(density).toFloat()
     val navBottom = WindowInsets.navigationBars.getBottom(density).toFloat()
+    // v1.5.70：平板横屏走双栏播放页。播放条要让开左侧那块常驻侧栏（不然会盖住侧栏底部），
+    // 封面 / 标题在页面态的落点也换成双栏里它们真正待的位置。
+    val wide = isWideLayout()
+    val barStart = if (wide) with(density) { PAD_SIDEBAR_WIDTH.toPx() } else 0f
     // 底部那排控件的真实高度：量到之前先用估值（只影响页面态封面的竖直位置，误差几 dp）
     val bottomBlock = if (PlayerPage.pageBottomBlockPx > 0f) PlayerPage.pageBottomBlockPx
     else with(density) { MorphSpec.PageBottomFallback.toPx() }
     // 只给横滑切歌的位移距离用（真正的排版宽度在各自的 layout 里按父约束算）
-    val textSlotW = (screenW - (barPad + barCover + barGap) - barButtons - barPad).coerceAtLeast(1f)
+    val textSlotW = (screenW - barStart - (barPad + barCover + barGap) - barButtons - barPad)
+        .coerceAtLeast(1f)
 
     // 播放页里封面所在那块区域的上下边界（屏幕坐标）：标题行下沿 → 底部控件上沿。
     // 封面在所有进度下都只在这条"屏幕坐标"的线上插值，跟容器长多高无关
@@ -185,6 +205,29 @@ internal fun MorphPlayerHost() {
     val pageCy = (pageCenterTop + pageCenterBottom) / 2f
     val coverRadiusStart = with(density) { MorphSpec.BarCoverRadius.toPx() }
     val coverRadiusEnd = with(density) { MorphSpec.PageCoverRadius.toPx() }
+
+    // ---- 目标落点：手机单栏 vs 平板双栏（平板那套按 PlayerWideContent 的排版算，那边排版不动）----
+    val widePad = with(density) { MorphSpec.WidePagePad.toPx() }
+    val contentH = (screenH - statusTop - navBottom).coerceAtLeast(1f)
+    val halfW = screenW / 2f
+    // 左栏那张封面是 fillMaxHeight().aspectRatio(1f) 居中在 32dp 留白里 → 边长 min(半屏宽, 可用高) 减去留白
+    val wideCoverSide = kotlin.math.min(halfW - widePad * 2f, contentH - widePad * 2f).coerceAtLeast(1f)
+    val wideTitleW = (halfW - with(density) {
+        (MorphSpec.WideTitlePadStart + MorphSpec.WideTitlePadEnd).toPx()
+    } - with(density) { MorphSpec.WideTitleIcon.toPx() }).coerceAtLeast(1f)
+
+    val targetSide = if (wide) wideCoverSide else pageSide
+    val targetCx = if (wide) halfW / 2f else screenW / 2f
+    val targetCy = if (wide) statusTop + contentH / 2f else pageCy
+    val targetRadiusEnd = if (wide) with(density) { MorphSpec.WideCoverRadius.toPx() } else coverRadiusEnd
+    val titleTargetX = if (wide) halfW + with(density) { MorphSpec.WideTitlePadStart.toPx() } else pagePad
+    val titleTargetTop = if (wide) statusTop + with(density) { MorphSpec.WideTitlePadTop.toPx() }
+    else statusTop + pageTopPad
+    val titleTargetW = if (wide) wideTitleW else (screenW - pagePad * 2f - pageTitleRight).coerceAtLeast(1f)
+    // 双栏里标题不居中于 56dp 行，而是顶部对齐 → 目标行高给 0，插值时从 56dp 收到 0
+    val titleTargetRowH = if (wide) 0f else pageTitleRow
+    val titleSpEnd = if (wide) MorphSpec.WideTitleSp else MorphSpec.PageTitleSp
+    val artistSpEnd = if (wide) MorphSpec.WideArtistSp else MorphSpec.PageArtistSp
 
     LaunchedEffect(screenH) { if (screenH > 0f) PlayerPage.heightPx = screenH }
 
@@ -300,7 +343,25 @@ internal fun MorphPlayerHost() {
                 .drawBehind {
                     // 这块面永远是实心的：播放页自己的底色只是"洗"在它上面（p≈0.28 才盖实），
                     // 所以往上拉的过程中不会透出首页列表
-                    drawRect(barColor)
+                    if (barStart <= 0f) {
+                        drawRect(barColor)
+                    } else {
+                        // v1.5.70 平板：左侧常驻侧栏那条要通高，播放条只铺侧栏右侧；
+                        // 一旦开始往上拉（有进度）整块面才铺满全宽，那时露出来的本来就是整屏双栏页
+                        val p = PlayerPage.progress.coerceIn(0f, 1f)
+                        drawRect(
+                            barColor,
+                            topLeft = Offset(barStart, 0f),
+                            size = Size((size.width - barStart).coerceAtLeast(0f), size.height)
+                        )
+                        if (p > 0f) {
+                            drawRect(
+                                barColor,
+                                size = Size(barStart, size.height),
+                                alpha = (p / 0.02f).coerceIn(0f, 1f)
+                            )
+                        }
+                    }
                 }
                 // 按下就把播放页组合出来（进度 0、看不见）：拖开/点开时不会卡在"首帧还没画出来"
                 .pointerInput(Unit) {
@@ -385,9 +446,12 @@ internal fun MorphPlayerHost() {
                     )
                 }
                 // 点一下播放条 = 打开播放页（页面开着时这里不当"点空白收起"）
-                .pointerInput(Unit) {
-                    detectTapGestures {
-                        if (PlayerPage.progress < 0.05f) PlayerPage.openFromTap()
+                .pointerInput(barStart) {
+                    detectTapGestures { off ->
+                        // v1.5.70 平板：容器是满宽的，但播放条只从侧栏右边开始画；
+                        // 落在侧栏那条上的点击不算点播放条，免得侧栏底部的条目点不动还误开播放页
+                        val onBarArea = barStart <= 0f || off.x >= barStart || PlayerPage.progress > 0.05f
+                        if (onBarArea && PlayerPage.progress < 0.05f) PlayerPage.openFromTap()
                     }
                 }
         ) {
@@ -404,31 +468,36 @@ internal fun MorphPlayerHost() {
                 )
             }
 
-            // 2.2 唯一那张封面：播放条 40dp 小方图 → 页面里那块整宽方图
+            // 2.2 唯一那张封面：播放条 40dp 小方图 → 页面里那块方图（手机=整宽，平板=左栏）
             MorphCover(
                 song = song,
                 barH = barH,
+                barStart = barStart,
                 barPad = barPad,
                 barCover = barCover,
-                pageSide = pageSide,
-                pageCy = pageCy,
+                targetSide = targetSide,
+                targetCx = targetCx,
+                targetCy = targetCy,
                 radiusStart = coverRadiusStart,
-                radiusEnd = coverRadiusEnd,
+                radiusEnd = targetRadiusEnd,
+                fitInside = wide,
             )
 
-            // 2.3 唯一那份标题 / 歌手：从"封面右边"长到"页面顶部"
+            // 2.3 唯一那份标题 / 歌手：从"封面右边"长到页面里的标题位（手机顶部 / 平板右栏）
             MorphTitle(
                 song = song,
                 barH = barH,
+                barStart = barStart,
                 barPad = barPad,
                 barCover = barCover,
                 barGap = barGap,
                 barButtons = barButtons,
-                pagePad = pagePad,
-                pageTitleRight = pageTitleRight,
-                statusTop = statusTop,
-                pageTopPad = pageTopPad,
-                pageTitleRow = pageTitleRow,
+                targetX = titleTargetX,
+                targetTop = titleTargetTop,
+                targetW = titleTargetW,
+                targetRowH = titleTargetRowH,
+                titleSpEnd = titleSpEnd,
+                artistSpEnd = artistSpEnd,
                 hintW = textSlotW,
                 barTitleColor = onBar,
                 barArtistColor = onBarDim,
@@ -491,12 +560,15 @@ internal fun MorphPlayerHost() {
 private fun MorphCover(
     song: Song?,
     barH: Float,
+    barStart: Float,
     barPad: Float,
     barCover: Float,
-    pageSide: Float,
-    pageCy: Float,
+    targetSide: Float,
+    targetCx: Float,
+    targetCy: Float,
     radiusStart: Float,
     radiusEnd: Float,
+    fitInside: Boolean,
 ) {
     // 换歌时原地交叉溶解（不位移、不缩放），与播放条原来的处理一致
     val key = song?.let { "${it.id}|${it.coverId}|${it.albumId}" } ?: ""
@@ -533,18 +605,18 @@ private fun MorphCover(
             val e = PlayerPage.contentScaleOf(p)
             val h = c.maxHeight.toFloat()
             val w = c.maxWidth.toFloat()
-            // 横向：播放条封面中线 → 屏幕水平中线
-            val barCx = barPad + barCover / 2f
-            val cx = barCx + (w / 2f - barCx) * e
+            // 横向：播放条封面中线 → 目标封面中线（手机=屏幕中线，平板=左栏中线）
+            val barCx = barStart + barPad + barCover / 2f
+            val cx = barCx + (targetCx - barCx) * e
             // 纵向：播放条里那条中线 → 页面里封面区域的中线。
             // p=0 时容器高度正好是播放条高度，所以播放条中线在容器坐标里就是 barH/2，
             // 这里的基准都是"容器自身的坐标"，不掺屏幕坐标，跟着容器一起长
             val barCy = barH / 2f
-            val cy = barCy + (pageCy - barCy) * e
-            val px = pageSide.roundToInt().coerceAtLeast(1)
+            val cy = barCy + (targetCy - barCy) * e
+            val px = targetSide.roundToInt().coerceAtLeast(1)
             val ph = measurable.measure(Constraints.fixed(px, px))
             layout(w.roundToInt(), h.roundToInt()) {
-                ph.place((cx - pageSide / 2f).roundToInt(), (cy - pageSide / 2f).roundToInt())
+                ph.place((cx - targetSide / 2f).roundToInt(), (cy - targetSide / 2f).roundToInt())
             }
         }
     ) {
@@ -553,8 +625,8 @@ private fun MorphCover(
                 .fillMaxSize()
                 .graphicsLayer {
                     val e = PlayerPage.contentScaleOf(PlayerPage.progress.coerceIn(0f, 1f))
-                    val side = barCover + (pageSide - barCover) * e
-                    val s = (side / pageSide).coerceIn(0.02f, 1f)
+                    val side = barCover + (targetSide - barCover) * e
+                    val s = (side / targetSide).coerceIn(0.02f, 1f)
                     scaleX = s
                     scaleY = s
                     transformOrigin = TransformOrigin(0.5f, 0.5f)
@@ -569,7 +641,8 @@ private fun MorphCover(
         ) {
             previous?.let {
                 AsyncImage(
-                    model = modelOf(it), contentDescription = null, contentScale = ContentScale.Crop,
+                    model = modelOf(it), contentDescription = null,
+                    contentScale = if (fitInside) ContentScale.Fit else ContentScale.Crop,
                     // 大幅缩小时用 mipmap 采样，播放条上的小图不会闪/毛
                     filterQuality = FilterQuality.Medium,
                     modifier = Modifier.fillMaxSize()
@@ -578,7 +651,7 @@ private fun MorphCover(
             AsyncImage(
                 model = modelOf(shown),
                 contentDescription = null,
-                contentScale = ContentScale.Crop,
+                contentScale = if (fitInside) ContentScale.Fit else ContentScale.Crop,
                 filterQuality = FilterQuality.Medium,
                 modifier = Modifier.fillMaxSize().graphicsLayer { alpha = fade.value }
             )
@@ -595,15 +668,17 @@ private fun MorphCover(
 private fun MorphTitle(
     song: Song?,
     barH: Float,
+    barStart: Float,
     barPad: Float,
     barCover: Float,
     barGap: Float,
     barButtons: Float,
-    pagePad: Float,
-    pageTitleRight: Float,
-    statusTop: Float,
-    pageTopPad: Float,
-    pageTitleRow: Float,
+    targetX: Float,
+    targetTop: Float,
+    targetW: Float,
+    targetRowH: Float,
+    titleSpEnd: Float,
+    artistSpEnd: Float,
     hintW: Float,
     barTitleColor: Color,
     barArtistColor: Color,
@@ -613,13 +688,13 @@ private fun MorphTitle(
     val titleSp by remember {
         derivedStateOf {
             val e = PlayerPage.contentScaleOf(PlayerPage.progress.coerceIn(0f, 1f))
-            (MorphSpec.BarTitleSp + (MorphSpec.PageTitleSp - MorphSpec.BarTitleSp) * e).roundToInt()
+            (MorphSpec.BarTitleSp + (titleSpEnd - MorphSpec.BarTitleSp) * e).roundToInt()
         }
     }
     val artistSp by remember {
         derivedStateOf {
             val e = PlayerPage.contentScaleOf(PlayerPage.progress.coerceIn(0f, 1f))
-            (MorphSpec.BarArtistSp + (MorphSpec.PageArtistSp - MorphSpec.BarArtistSp) * e).roundToInt()
+            (MorphSpec.BarArtistSp + (artistSpEnd - MorphSpec.BarArtistSp) * e).roundToInt()
         }
     }
     // 0..8 级：颜色 / 行距 / 字重都按它量化，跨一级才重组
@@ -639,10 +714,9 @@ private fun MorphTitle(
             val e = PlayerPage.contentScaleOf(PlayerPage.progress.coerceIn(0f, 1f))
             val h = c.maxHeight.toFloat()
             val w = c.maxWidth.toFloat()
-            val barTextX = barPad + barCover + barGap
+            val barTextX = barStart + barPad + barCover + barGap
             val barTextW = (w - barTextX - barButtons - barPad).coerceAtLeast(1f)
-            val pageTextW = (w - pagePad * 2f - pageTitleRight).coerceAtLeast(1f)
-            val textW = barTextW + (pageTextW - barTextW) * e
+            val textW = barTextW + (targetW - barTextW) * e
             val ph = measurable.measure(
                 Constraints(
                     minWidth = textW.roundToInt().coerceAtLeast(1),
@@ -656,10 +730,11 @@ private fun MorphTitle(
             // p=1 时容器就是整屏，两者同坐标。这样拖动中标题一直贴着"露出来的那条边"往上走，
             // 不会先沉到底部再往上跑。
             val barTop = 0f
-            val pageTop = statusTop + pageTopPad
-            val bandTop = barTop + (pageTop - barTop) * e
-            val x = barTextX + (pagePad - barTextX) * e
-            val y = bandTop + (pageTitleRow - ph.height) / 2f
+            val bandTop = barTop + (targetTop - barTop) * e
+            val x = barTextX + (targetX - barTextX) * e
+            // 行高：手机页面态是"居中在 56dp 标题行里"，平板双栏是"顶部对齐"（目标行高 0）
+            val rowH = barH + (targetRowH - barH) * e
+            val y = bandTop + (rowH - ph.height) / 2f
             layout(w.roundToInt(), h.roundToInt()) {
                 ph.place(x.roundToInt(), y.roundToInt())
             }

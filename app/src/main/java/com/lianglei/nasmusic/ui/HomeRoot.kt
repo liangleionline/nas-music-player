@@ -101,8 +101,9 @@ private val systemEntries = listOf(
 
 private val DRAWER_WIDTH = 200.dp
 
-/** v1.5.57：平板横屏常驻侧栏宽度（比抽屉宽一点，图标 + 文字更舒展） */
-private val PAD_SIDEBAR_WIDTH = 236.dp
+/** v1.5.57：平板横屏常驻侧栏宽度（比抽屉宽一点，图标 + 文字更舒展）
+ *  v1.5.70：morph 容器在平板上的播放条要跳过这块侧栏，所以放开给播放层读 */
+internal val PAD_SIDEBAR_WIDTH = 236.dp
 
 /**
  * v1.5.57：是否走大屏双栏（平板 + 横屏）。
@@ -192,8 +193,8 @@ fun HomeRoot() {
                 onCloseDrawer = {},
                 isWide = true
             )
-            // v1.5.63 播放页浮层（必须最后组合，才能盖住侧栏与播放条）
-            PlayerPageOverlay()
+            // v1.5.70：平板横屏也换成同一个控件（morph），播放页不再是另一个浮层
+            MorphPlayerHost()
         }
         return
     }
@@ -514,10 +515,8 @@ private fun HomeContent(
             }
         }
     }
-        // 平板横屏：播放条只铺右侧内容区，左侧侧栏保持通高，不会被播放条截断
-        if (isWide) {
-            HomeMiniPlayer(context, Modifier.align(Alignment.BottomCenter).fillMaxWidth())
-        }
+        // 平板横屏：播放条由 MorphPlayerHost 画（它自己会把播放条避让到侧栏右侧），
+        // 这里不再另画一份，否则底部会出现两条
         }
     }
 

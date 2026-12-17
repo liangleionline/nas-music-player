@@ -830,7 +830,9 @@ fun PlayerScreen(
     // 平板横屏保持常驻不透明（双栏页不做内容缩放，半透明只会显得脏）。
     val bgAlphaMod = Modifier.graphicsLayer {
         val mix = contentMix()
-        alpha = if (isWide || mix <= 0.001f) 1f
+        // v1.5.70：平板横屏也走 morph 了，整块面同样随进度变实；
+        // 只有"非 morph 的旧双栏浮层"才恒为不透明
+        alpha = if ((isWide && !morphMode) || mix <= 0.001f) 1f
         else PlayerPage.bgAlphaOf(openProgress().coerceIn(0f, 1f))
     }
     Box(
@@ -842,9 +844,12 @@ fun PlayerScreen(
         }
         if (isWide) {
             // 平板横屏：左封面 + 右歌词/控制（右侧静置自动隐藏，点封面唤出）
+            // v1.5.70：morph 模式下封面与标题由 MorphPlayerHost 那一个节点画（它一路长到左栏/右栏），
+            // 这里只保留排版占位，双栏的排布一个字没动
             PlayerWideContent(
                 song = song,
                 coverModel = coverModel,
+                morphMode = morphMode,
                 lrcLines = lrcLines,
                 lyricSource = lyricSource,
                 candidates = candidates,
@@ -1280,6 +1285,7 @@ private fun PlayerActionRow(
 private fun PlayerWideContent(
     song: Song?,
     coverModel: Any?,
+    morphMode: Boolean = false,
     lrcLines: List<LrcLine>,
     lyricSource: String,
     candidates: List<LyricCandidate>,
@@ -1307,13 +1313,15 @@ private fun PlayerWideContent(
             var lastCoverPainter by remember { mutableStateOf<Painter?>(null) }
             val coverLoaded = coverPainter.state is AsyncImagePainter.State.Success
             if (coverLoaded) lastCoverPainter = coverPainter
-            Image(
-                painter = if (coverLoaded) coverPainter else (lastCoverPainter ?: coverPainter),
-                contentDescription = null,
-                contentScale = ContentScale.Fit,
-                modifier = Modifier.fillMaxHeight().aspectRatio(1f)
-                    .clip(RoundedCornerShape(16.dp))
-            )
+            if (!morphMode) {
+                Image(
+                    painter = if (coverLoaded) coverPainter else (lastCoverPainter ?: coverPainter),
+                    contentDescription = null,
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.fillMaxHeight().aspectRatio(1f)
+                        .clip(RoundedCornerShape(16.dp))
+                )
+            }
             IconButton(
                 onClick = onClose,
                 modifier = Modifier.align(Alignment.TopStart)
@@ -1332,7 +1340,13 @@ private fun PlayerWideContent(
                 .padding(start = 16.dp, end = 28.dp, top = 12.dp, bottom = 10.dp)
         ) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
+                // morph 模式下这两行文字由外面那个节点画（同一个"标题"从小字长大），
+                // 这里留着占位、透明度归零，右栏的行高与下方歌词位置都不变
+                Column(
+                    Modifier.weight(1f).then(
+                        if (morphMode) Modifier.graphicsLayer { alpha = 0f } else Modifier
+                    )
+                ) {
                     Text(
                         song?.title ?: "—",
                         color = Color.White,

@@ -156,6 +156,12 @@ internal object PlayerPage {
 
     private const val OPEN_MS = 560
     private const val CLOSE_MS = 220
+    /** v1.5.70：点按展开单独一条曲线 —— 0.3s，减速别那么"前重后轻"，
+     *  让封面长大这段真的看得见（原来的 560ms 前 30% 就走完 80%，观感像 200ms 的收起动画） */
+    private const val TAP_OPEN_MS = 300
+    private val TAP_OPEN_EASING = CubicBezierEasing(0.22f, 0.68f, 0.24f, 1f)
+    /** v1.5.70：往上拖过屏高 1/8 松手就展开（progress 与拖动距离 1:1，屏高 = 1） */
+    private const val OPEN_DRAG_FRACTION = 0.125f
     /** 录屏反解的软着陆曲线：controlX1=0.14 Y1=1.0 X2=0.30 Y2=1.0 */
     private val OPEN_EASING = CubicBezierEasing(0.14f, 1f, 0.30f, 1f)
 
@@ -171,7 +177,8 @@ internal object PlayerPage {
         showQueue = showQueuePage
         visible = true
         scaleMix = 0f
-        animateTo(1f, tween(OPEN_MS, easing = OPEN_EASING))
+        // v1.5.70：点按展开走 0.3s 的减速曲线，封面从小图标长到页面那块的过程看得清
+        animateTo(1f, tween(TAP_OPEN_MS, easing = TAP_OPEN_EASING))
     }
 
     /** 收起：缩回底部播放条（录屏里收起比弹出快得多，约 180~220ms） */
@@ -218,13 +225,16 @@ internal object PlayerPage {
         if (blocking != b) blocking = b
     }
 
-    /** 松手：按速度/过没过半决定开还是收 */
+    /** 松手：按速度 / 拖过的距离决定开还是收 */
     fun dragEnd(velocityY: Float) {
         gestureActive = false
+        // v1.5.70：展开阈值从"过一半"降到"拖过屏高 1/8"——往上拉一点点再松手就直接开完，
+        // 不用非得拖到屏幕中间，手感不再老是回弹（progress 与拖动距离是 1:1，屏高=1）。
         val open = when {
             velocityY <= -1100f -> true
             velocityY >= 1100f -> false
-            else -> progress >= 0.5f
+            progress >= 0.5f -> true
+            else -> progress >= OPEN_DRAG_FRACTION
         }
         if (open) {
             // 剩余行程越短，补完的动画也越短，松手后不会"拖泥带水"
