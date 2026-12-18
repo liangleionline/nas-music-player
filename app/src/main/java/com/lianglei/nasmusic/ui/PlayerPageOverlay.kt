@@ -129,6 +129,17 @@ internal object PlayerPage {
     internal var wideTitleBlockPx by mutableFloatStateOf(0f)
 
     /**
+     * 平板"方形对"里左边封面那一格的实测矩形（根坐标），由 PlayerWideContent 量出来回填。
+     *
+     * v1.5.71-pad6：封面是 morph 那个节点画的，它的落点原先按"屏幕参数反推"的一套公式算，
+     * 和版面里真正排出来的那一格差着一条系统栏的高度（版面用的是父容器扣掉系统栏之后的高度，
+     * morph 那边又按 Configuration 的屏幕高再扣了一次）——结果就是右栏底边（时间那一行）
+     * 比封面底边低了五十多 dp，时间数字掉到封面下面去了。
+     * 现在改成直接照这一格的实测矩形画：封面、标题、右栏底边永远是同一条线。
+     */
+    internal var wideCoverRect: Rect? by mutableStateOf<Rect?>(null)
+
+    /**
      * 播放页里的浮层（歌曲信息面板）是否正在显示。
      *
      * morph 的封面与标题是播放页**之后**画的兄弟节点，层级天然在页面内容之上：

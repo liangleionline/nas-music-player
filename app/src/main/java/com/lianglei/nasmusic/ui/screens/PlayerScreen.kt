@@ -43,6 +43,7 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
@@ -1341,7 +1342,19 @@ private fun PlayerWideContent(
             Row(Modifier.width(widePairW).height(wideSide)) {
                 // ---------------- 左：封面（1:1 完整显示，不裁切、不铺满；尺寸保持不变） ----------------
                 Box(
-                    Modifier.size(wideSide),
+                    // v1.5.71-pad6：把这一格的实测矩形回填给 morph —— 封面就画在这一格上，
+                    // 于是"右栏底边（时间那一行）"和"封面底边"永远同一条线，两套公式各算各的不会再差一条系统栏。
+                    // 只在整页展开、静止时量：收起/拖动过程里这一格是被压扁的，量到的不是页面态的位置
+                    Modifier.size(wideSide).onGloballyPositioned { c ->
+                        val b = c.boundsInRoot()
+                        val full = PlayerPage.fullHeightPx
+                        if (b.width > 240f && full > 0f && !PlayerPage.gestureActive &&
+                            PlayerPage.containerPx >= full - 2f &&
+                            PlayerPage.wideCoverRect != b
+                        ) {
+                            PlayerPage.wideCoverRect = b
+                        }
+                    },
                     contentAlignment = Alignment.Center
                 ) {
                     val coverPainter = rememberAsyncImagePainter(model = coverModel)

@@ -220,18 +220,27 @@ internal fun MorphPlayerHost() {
     // v1.5.71：方形对下面还有一排按键，算封面边长时要把这排的高度一起扣掉
     val wideRowH = with(density) { MorphSpec.WideRowH.toPx() }
     val wideRowGap = with(density) { MorphSpec.WideRowGap.toPx() }
-    val wideCoverSide = kotlin.math.min(
+    // 兜底几何（还没量到版面那一格时用）：按屏幕参数反推
+    val wideSideCalc = kotlin.math.min(
         kotlin.math.min(halfW - widePad * 2f, contentH - widePad * 2f - wideRowH - wideRowGap),
         contentH - with(density) { MorphSpec.WideArrowBand.toPx() } * 2f - wideRowH - wideRowGap
     ).coerceAtLeast(1f)
     // 方形对整宽 = 2×边长 + 间距，整块水平居中 → 左缘 / 封面中心 / 右块起点都从它推
-    val widePairLeft = ((screenW - (wideCoverSide * 2f + wideGap)) / 2f).coerceAtLeast(0f)
+    val wideLeftCalc = ((screenW - (wideSideCalc * 2f + wideGap)) / 2f).coerceAtLeast(0f)
+    val wideBlockHCalc = wideSideCalc + wideRowGap + wideRowH
+    val wideTopCalc = statusTop + (contentH - wideBlockHCalc) / 2f
+
+    // v1.5.71-pad6：优先用版面里那一格的实测矩形（PlayerWideContent 回填）。
+    // 上面那套公式和版面各自按自己的口径算可用高度，两边会差出一条系统栏 ——
+    // 差出来的那几十 dp 全落在右栏底边（时间那一行）上，数字就掉到封面底边下面去了。
+    // 照着版面实测画，封面底边 / 右栏底边 / 标题顶边永远是同一条线。
+    val wideMeasured = PlayerPage.wideCoverRect
+    val wideCoverSide = wideMeasured?.width?.takeIf { it > 1f } ?: wideSideCalc
+    val widePairLeft = wideMeasured?.let { it.left - PlayerPage.layerOrigin.x } ?: wideLeftCalc
+    val widePairTop = wideMeasured?.let { it.top - PlayerPage.layerOrigin.y } ?: wideTopCalc
     val wideCoverCx = widePairLeft + wideCoverSide / 2f
     // 右上角那个竖排「更多」去掉了，标题占满右栏宽度
     val wideTitleW = wideCoverSide
-    // 整块（方形对 + 间距 + 按键排）在内容区里垂直居中 → 方形对顶边 / 封面中心都从它推
-    val wideBlockH = wideCoverSide + wideRowGap + wideRowH
-    val widePairTop = statusTop + (contentH - wideBlockH) / 2f
 
     val targetSide = if (wide) wideCoverSide else pageSide
     val targetCx = if (wide) wideCoverCx else screenW / 2f
