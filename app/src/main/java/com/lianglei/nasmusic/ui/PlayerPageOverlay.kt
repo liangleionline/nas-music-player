@@ -119,6 +119,15 @@ internal object PlayerPage {
     /** 播放页底部那排控件（进度条 + 三键 + 操作行）的实测高度：页面态封面要在它上方居中 */
     internal var pageBottomBlockPx by mutableFloatStateOf(0f)
 
+    /**
+     * 平板右栏"标题 + 歌手"这一块文字的实测高度（px），由 PlayerWideContent 量出来回填。
+     *
+     * morph 的标题节点是"在一个 fillMaxSize 的盒子里垂直居中"画的，所以它落在哪儿完全取决于
+     * 传进去的行高：行高 = 这块文字自己的高度时，文字的顶边正好压在目标顶边上（= 封面顶边）。
+     * 之前平板传 0，标题就被放到了半个屏以下，跑到歌词下面去了。
+     */
+    internal var wideTitleBlockPx by mutableFloatStateOf(0f)
+
     /** 单控件容器此刻的真实高度（px）：判断底部那排控件是不是被压扁着量的，要用它 */
     @Volatile
     internal var containerPx = 0f

@@ -1353,9 +1353,24 @@ private fun PlayerWideContent(
                     // morph 模式下这两行文字由外面那个节点画（同一个"标题"从小字长大），
                     // 这里留着占位、透明度归零，右栏的行高与下方歌词位置都不变
                     Column(
-                        Modifier.weight(1f).then(
-                            if (morphMode) Modifier.graphicsLayer { alpha = 0f } else Modifier
-                        )
+                        Modifier.weight(1f)
+                            // v1.5.71：把这块文字的真实高度量出来回填给 morph 标题用，
+                            // 让它在这一行里居中时顶边正好压在封面顶边上（不再靠猜 56/58dp）
+                            .onGloballyPositioned { c ->
+                                // 只认"整页展开、手指没在拖"时的实测：收起/半开时右栏被压扁，
+                                // 量到的不是标题块的自然高度（会把 morph 标题往上带）
+                                val h = c.size.height.toFloat()
+                                val full = PlayerPage.fullHeightPx
+                                if (h > 40f && !PlayerPage.gestureActive && full > 0f &&
+                                    PlayerPage.containerPx >= full - 2f &&
+                                    PlayerPage.wideTitleBlockPx != h
+                                ) {
+                                    PlayerPage.wideTitleBlockPx = h
+                                }
+                            }
+                            .then(
+                                if (morphMode) Modifier.graphicsLayer { alpha = 0f } else Modifier
+                            )
                     ) {
                         Text(
                             song?.title ?: "—",

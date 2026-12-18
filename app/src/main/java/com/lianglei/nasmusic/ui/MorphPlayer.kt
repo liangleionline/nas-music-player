@@ -129,6 +129,8 @@ internal object MorphSpec {
     val WideArrowBand = 56.dp
     /** 右块标题行右侧的「更多」按钮占位 */
     val WideMoreButton = 48.dp
+    /** 右栏标题块（标题 30sp + 4dp + 歌手 16sp）高度的兜底值；真值由 PlayerScreen 量出来回填 */
+    val WideTitleBlockFallback = 58.dp
     val WideCoverRadius = 16.dp
     const val WideTitleSp = 30f
     const val WideArtistSp = 16f
@@ -230,8 +232,13 @@ internal fun MorphPlayerHost() {
     val titleTargetTop = if (wide) statusTop + (contentH - wideCoverSide) / 2f
     else statusTop + pageTopPad
     val titleTargetW = if (wide) wideTitleW else (screenW - pagePad * 2f - pageTitleRight).coerceAtLeast(1f)
-    // 双栏里标题不居中于 56dp 行，而是顶部对齐 → 目标行高给 0，插值时从 56dp 收到 0
-    val titleTargetRowH = if (wide) 0f else pageTitleRow
+    // 平板：标题块（标题 + 歌手）在右栏里的实测高度，由 PlayerWideContent 量出来回填。
+    // 文字块被"居中在 rowH 里"，所以 rowH 给成它自己的高度，顶边就正好落在 bandTop（= 封面顶边）上。
+    // 之前在平板传 0，等于让它居中在一条没有高度的行里，标题会被抬到最后 build 里跑到了歌词下方。
+    val titleTargetRowH = if (wide) {
+        PlayerPage.wideTitleBlockPx.takeIf { it > 0f }
+            ?: with(density) { MorphSpec.WideTitleBlockFallback.toPx() }
+    } else pageTitleRow
     val titleSpEnd = if (wide) MorphSpec.WideTitleSp else MorphSpec.PageTitleSp
     val artistSpEnd = if (wide) MorphSpec.WideArtistSp else MorphSpec.PageArtistSp
 
@@ -746,13 +753,13 @@ private fun MorphTitle(
             val barTop = 0f
             val bandTop = barTop + (targetTop - barTop) * e
             val x = barTextX + (targetX - barTextX) * e
-            // 行高：手机页面态是"居中在 56dp 标题行里"，平板双栏是"顶部对齐"（目标行高 0）
-            // v1.5.71 修正：目标行高 0 表示"顶部对齐"，偏移必须是 0；
-            // 若仍按 (rowH - ph.height)/2 算，p=1 时标题会被上提半个文字块（在平板就是 28dp 左右），
-            // 于是"背包"整体凸到封面顶边上方——这就是用户看到的标题还在封面上头。现在按偏移量插值。
-            val offStart = (barH - ph.height) / 2f
-            val offEnd = if (targetRowH > 0f) (targetRowH - ph.height) / 2f else 0f
-            val y = bandTop + offStart + (offEnd - offStart) * e
+            // 行高：手机页面态是"居中在 56dp 标题行里"，平板是"居中在标题块自己的高度里"（= 顶部对齐）。
+            // 注意 ph 是那个 fillMaxSize 的内层 Box（高度 = 整屏），文字在里面垂直居中，
+            // 所以"文字中心 = bandTop + rowH/2"，rowH 给多少就决定了文字块落在哪儿：
+            //   rowH = 56dp（播放条/手机标题行）→ 居中在 56dp 条里；
+            //   rowH = 标题块实测高度（平板）→ 文字块顶边正好压在 bandTop 上。
+            val rowH = barH + (targetRowH - barH) * e
+            val y = bandTop + (rowH - ph.height) / 2f
             layout(w.roundToInt(), h.roundToInt()) {
                 ph.place(x.roundToInt(), y.roundToInt())
             }
