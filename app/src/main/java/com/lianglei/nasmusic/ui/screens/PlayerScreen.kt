@@ -1280,7 +1280,10 @@ private fun PlayerActionRow(
 
 /** v1.5.71 平板歌词窗口：五行行高（24sp 正文行盒 ≈31dp + 组末 27dp 间距 ≈58dp） */
 private val WIDE_LYRIC_LINE_H = 58.dp
-private const val WIDE_LYRIC_LINES = 5
+// v1.5.71-pad7：5 → 7。用户反馈这一块上下还有一两行的余量，左边"词 EMBEDDED"那条太靠上；
+// 窗口给到 7 行后整块自然变高（下方还有空间就长、没有就贴着可用高封顶），来源 chip 跟着被压下来。
+// 上限仍是"右栏给歌词留下的可用高"，不会挤到进度条。
+private const val WIDE_LYRIC_LINES = 7
 
 /**
  * 平板横屏播放页（v1.5.58 双栏；v1.5.59 去掉自动收起；v1.5.71 收成"方形对"）。
