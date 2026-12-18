@@ -91,6 +91,7 @@ import android.widget.Toast
 import com.lianglei.nasmusic.player.PlayMode
 import com.lianglei.nasmusic.player.PlayerManager
 import com.lianglei.nasmusic.ui.PlayerPage
+import com.lianglei.nasmusic.ui.MorphSpec
 import com.lianglei.nasmusic.ui.isWideLayout
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
@@ -1272,14 +1273,21 @@ private fun PlayerActionRow(
     }
 }
 
+/** v1.5.71 平板歌词窗口：五行行高（24sp 正文行盒 ≈31dp + 组末 27dp 间距 ≈58dp） */
+private val WIDE_LYRIC_LINE_H = 58.dp
+private const val WIDE_LYRIC_LINES = 5
+
 /**
- * 平板横屏播放页（v1.5.58 双栏；v1.5.59 去掉自动收起、封面改 1:1 完整显示）。
+ * 平板横屏播放页（v1.5.58 双栏；v1.5.59 去掉自动收起；v1.5.71 收成"方形对"）。
  *
- * 布局：左侧封面，右侧标题 + 歌词 + 进度 + 控制，两栏等宽常驻。
- * 封面按 1:1 完整显示（ContentScale.Fit，不裁切、也不放大铺满）：多数歌曲没有高清方图，
- * 硬铺全屏既会糊，又会把上下裁掉，观感反而更差；这里只按面板高度缩放到正方形，居中留白。
- * 右侧控制区不自动隐藏——用户明确不需要（封面常驻可见更实用，控制也一直可点）。
- * 左上角「⌄」与返回键同一条路径退出播放页（保留下滑窗口动画）。
+ * 布局（v1.5.71）：左边封面与右边内容块并排，两块的**边长为同一个值**（封面边长），
+ * 整体在页面里水平垂直都居中：
+ *  - 封面按 1:1 完整显示（ContentScale.Fit，不裁切、也不放大铺满）：多数歌曲没有高清方图，
+ *    硬铺全屏既会糊，又会把上下裁掉；尺寸与旧版一致，只是不再占满整个左半屏；
+ *  - 右块宽 = 高 = 封面边长：标题从封面顶边开始（不再顶到状态栏），歌词、进度、控制、
+ *    五个功能键都收在这块方形里，比旧版窄也矮；
+ *  - 歌词只留一个五行窗口，当前句在正中、上下各两行；
+ *  - 左上角「⌄」放在封面上方那条空带里垂直居中，离封面远一点；它与返回键同一条路径退出播放页。
  */
 @Composable
 private fun PlayerWideContent(
@@ -1303,104 +1311,129 @@ private fun PlayerWideContent(
     onMore: () -> Unit,
     onClose: () -> Unit,
 ) {
-    Row(Modifier.fillMaxSize().systemBarsPadding()) {
-        // ---------------- 左：封面（1:1 完整显示，不裁切、不铺满） ----------------
-        Box(
-            Modifier.weight(1f).fillMaxHeight().padding(32.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            val coverPainter = rememberAsyncImagePainter(model = coverModel)
-            var lastCoverPainter by remember { mutableStateOf<Painter?>(null) }
-            val coverLoaded = coverPainter.state is AsyncImagePainter.State.Success
-            if (coverLoaded) lastCoverPainter = coverPainter
-            if (!morphMode) {
-                Image(
-                    painter = if (coverLoaded) coverPainter else (lastCoverPainter ?: coverPainter),
-                    contentDescription = null,
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier.fillMaxHeight().aspectRatio(1f)
-                        .clip(RoundedCornerShape(16.dp))
-                )
-            }
-            IconButton(
-                onClick = onClose,
-                modifier = Modifier.align(Alignment.TopStart)
+    // v1.5.71（平板 UI 收拢）：左边封面与右边内容块并排成一个"方形对"，整体在页面里居中。
+    //  - 封面尺寸不变（仍是 min(半屏宽, 可用高) - 2×32dp），只是不再占满整个左半屏；
+    //  - 右块宽 = 高 = 封面边长：标题不再顶到状态栏（从封面顶边开始），整块比原来窄、比原来低；
+    //  - 歌词只留一个五行窗口（见 WIDE_LYRIC_LINES），当前句在正中；
+    //  - 左上角「⌄」挪到封面上方那条空带里垂直居中，离封面远一点。
+    BoxWithConstraints(Modifier.fillMaxSize().systemBarsPadding(), contentAlignment = Alignment.Center) {
+        // 封面边长与 MorphPlayer 的 targetSide 同一个公式：宽度按半屏算、高度再让出上方那条「⌄」空带
+        val wideSide = minOf(
+            (maxWidth / 2f) - MorphSpec.WidePagePad * 2,
+            maxHeight - MorphSpec.WidePagePad * 2,
+            maxHeight - MorphSpec.WideArrowBand * 2
+        ).coerceAtLeast(160.dp)
+        val widePairW = wideSide * 2 + MorphSpec.WideGap
+        val wideTopGap = ((maxHeight - wideSide) / 2f).coerceAtLeast(0.dp)
+
+        Row(Modifier.width(widePairW).height(wideSide)) {
+            // ---------------- 左：封面（1:1 完整显示，不裁切、不铺满；尺寸保持不变） ----------------
+            Box(
+                Modifier.size(wideSide),
+                contentAlignment = Alignment.Center
             ) {
-                Icon(
-                    Icons.Filled.KeyboardArrowDown,
-                    contentDescription = "收起播放页",
-                    tint = Color.White.copy(alpha = 0.9f),
-                    modifier = Modifier.size(34.dp)
+                val coverPainter = rememberAsyncImagePainter(model = coverModel)
+                var lastCoverPainter by remember { mutableStateOf<Painter?>(null) }
+                val coverLoaded = coverPainter.state is AsyncImagePainter.State.Success
+                if (coverLoaded) lastCoverPainter = coverPainter
+                if (!morphMode) {
+                    Image(
+                        painter = if (coverLoaded) coverPainter else (lastCoverPainter ?: coverPainter),
+                        contentDescription = null,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier.fillMaxSize()
+                            .clip(RoundedCornerShape(MorphSpec.WideCoverRadius))
+                    )
+                }
+            }
+            Spacer(Modifier.width(MorphSpec.WideGap))
+            // ---------------- 右：标题 + 歌词 + 进度 + 控制（整块与封面同宽同高，常驻显示） ----------------
+            Column(Modifier.size(wideSide)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    // morph 模式下这两行文字由外面那个节点画（同一个"标题"从小字长大），
+                    // 这里留着占位、透明度归零，右栏的行高与下方歌词位置都不变
+                    Column(
+                        Modifier.weight(1f).then(
+                            if (morphMode) Modifier.graphicsLayer { alpha = 0f } else Modifier
+                        )
+                    ) {
+                        Text(
+                            song?.title ?: "—",
+                            color = Color.White,
+                            fontSize = 30.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            song?.artist ?: "",
+                            color = Color.White.copy(alpha = 0.62f),
+                            fontSize = 16.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    IconButton(onClick = onMore, modifier = Modifier.size(MorphSpec.WideMoreButton)) {
+                        Icon(
+                            Icons.Filled.MoreVert, null,
+                            tint = Color.White.copy(alpha = 0.85f),
+                            modifier = Modifier.size(24.dp)
+                        )
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+                // v1.5.71：歌词只留"五行窗口"（当前句在正中、上下各两行），窗口比剩余空间矮时居中留白，
+                // 不再把十几行全铺满（用户要求少展示几行，但不少于三行）
+                BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
+                    val lyricWindowH = minOf(maxHeight, WIDE_LYRIC_LINE_H * WIDE_LYRIC_LINES.toFloat())
+                    Box(Modifier.fillMaxWidth().height(lyricWindowH).align(Alignment.Center)) {
+                        // 字号按大屏放大到 24sp（手机端仍 20sp）；锚点上提半行 → 当前句正中
+                        LyricPanelContent(
+                            lrcLines = lrcLines,
+                            lyricSource = lyricSource,
+                            candidates = candidates,
+                            selectedKey = selectedKey,
+                            onlineLoading = onlineLoading,
+                            lyricsLoading = lyricsLoading,
+                            onSelectSource = onSelectSource,
+                            onRefreshOnline = onRefreshOnline,
+                            lyricFontSp = 24.sp,
+                            lyricAnchorUpDp = WIDE_LYRIC_LINE_H / 2f,
+                        )
+                    }
+                }
+                Spacer(Modifier.height(4.dp))
+                PlayerProgressRow()
+                Spacer(Modifier.height(2.dp))
+                PlayerControlsRow()
+                Spacer(Modifier.height(2.dp))
+                PlayerActionRow(
+                    playMode = playMode,
+                    sleepUntil = sleepUntil,
+                    remainingSec = remainingSec,
+                    onSleepClick = onSleepClick,
+                    onEqualizer = onEqualizer,
+                    onOpenQueue = onOpenQueue,
+                    onMore = onMore,
                 )
             }
         }
-        // ---------------- 右：标题 + 歌词 + 进度 + 控制（常驻显示） ----------------
-        Column(
-            Modifier.weight(1f).fillMaxHeight()
-                .padding(start = 16.dp, end = 28.dp, top = 12.dp, bottom = 10.dp)
+
+        // 左上角「⌄」：横在封面上方那条空带里垂直居中，水平与封面左缘对齐——离封面远一点，
+        // 也不再挤在封面角上（之前它在左栏的 TopStart，几乎贴着封面）
+        IconButton(
+            onClick = onClose,
+            modifier = Modifier.align(Alignment.TopStart).offset(
+                x = (maxWidth - widePairW) / 2f,
+                y = ((wideTopGap - 48.dp) / 2f).coerceAtLeast(0.dp)
+            )
         ) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                // morph 模式下这两行文字由外面那个节点画（同一个"标题"从小字长大），
-                // 这里留着占位、透明度归零，右栏的行高与下方歌词位置都不变
-                Column(
-                    Modifier.weight(1f).then(
-                        if (morphMode) Modifier.graphicsLayer { alpha = 0f } else Modifier
-                    )
-                ) {
-                    Text(
-                        song?.title ?: "—",
-                        color = Color.White,
-                        fontSize = 30.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        song?.artist ?: "",
-                        color = Color.White.copy(alpha = 0.62f),
-                        fontSize = 16.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-                IconButton(onClick = onMore) {
-                    Icon(
-                        Icons.Filled.MoreVert, null,
-                        tint = Color.White.copy(alpha = 0.85f),
-                        modifier = Modifier.size(24.dp)
-                    )
-                }
-            }
-            Spacer(Modifier.height(4.dp))
-            Box(Modifier.fillMaxWidth().weight(1f)) {
-                // 字号按大屏放大到 24sp（手机端仍 20sp），当前句锚点上提值同步放大，保持"正中偏上两行"
-                LyricPanelContent(
-                    lrcLines = lrcLines,
-                    lyricSource = lyricSource,
-                    candidates = candidates,
-                    selectedKey = selectedKey,
-                    onlineLoading = onlineLoading,
-                    lyricsLoading = lyricsLoading,
-                    onSelectSource = onSelectSource,
-                    onRefreshOnline = onRefreshOnline,
-                    lyricFontSp = 24.sp,
-                    lyricAnchorUpDp = 126.dp,
-                )
-            }
-            Spacer(Modifier.height(4.dp))
-            PlayerProgressRow()
-            Spacer(Modifier.height(2.dp))
-            PlayerControlsRow()
-            Spacer(Modifier.height(2.dp))
-            PlayerActionRow(
-                playMode = playMode,
-                sleepUntil = sleepUntil,
-                remainingSec = remainingSec,
-                onSleepClick = onSleepClick,
-                onEqualizer = onEqualizer,
-                onOpenQueue = onOpenQueue,
-                onMore = onMore,
+            Icon(
+                Icons.Filled.KeyboardArrowDown,
+                contentDescription = "收起播放页",
+                tint = Color.White.copy(alpha = 0.9f),
+                modifier = Modifier.size(36.dp)
             )
         }
     }

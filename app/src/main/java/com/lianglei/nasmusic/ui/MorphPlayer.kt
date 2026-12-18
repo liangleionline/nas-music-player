@@ -121,14 +121,14 @@ internal object MorphSpec {
     val PageTitleRight = 38.dp
 
     // ---------------- 平板横屏双栏播放页（PlayerWideContent 的原排版，只用来算 morph 的目标几何） ----------------
-    /** 左栏封面的四周留白 */
+    /** 双栏"方形对"离屏幕边的留白（封面尺寸 = min(半屏宽, 可用高) - 2×该值） */
     val WidePagePad = 32.dp
-    /** 右栏内边距：start 16 / end 28 / top 12（与 PlayerWideContent 一致） */
-    val WideTitlePadStart = 16.dp
-    val WideTitlePadEnd = 28.dp
-    val WideTitlePadTop = 12.dp
-    /** 右栏标题右侧还有一个 48dp 的 MoreVert */
-    val WideTitleIcon = 48.dp
+    /** v1.5.71：封面与右侧内容块之间的间距 */
+    val WideGap = 32.dp
+    /** v1.5.71：封面上方给「⌄」留的空带——高度紧张时优先保证这条带子，不让「⌄」贴到封面上 */
+    val WideArrowBand = 56.dp
+    /** 右块标题行右侧的「更多」按钮占位 */
+    val WideMoreButton = 48.dp
     val WideCoverRadius = 16.dp
     const val WideTitleSp = 30f
     const val WideArtistSp = 16f
@@ -206,22 +206,28 @@ internal fun MorphPlayerHost() {
     val coverRadiusStart = with(density) { MorphSpec.BarCoverRadius.toPx() }
     val coverRadiusEnd = with(density) { MorphSpec.PageCoverRadius.toPx() }
 
-    // ---- 目标落点：手机单栏 vs 平板双栏（平板那套按 PlayerWideContent 的排版算，那边排版不动）----
+    // ---- 目标落点：手机单栏 vs 平板双栏（平板那套按 PlayerWideContent 的排版算）----
+    // v1.5.71：平板收成"方形对"——封面与右块边长相同、并排居中，封面尺寸公式不变。
     val widePad = with(density) { MorphSpec.WidePagePad.toPx() }
+    val wideGap = with(density) { MorphSpec.WideGap.toPx() }
     val contentH = (screenH - statusTop - navBottom).coerceAtLeast(1f)
     val halfW = screenW / 2f
-    // 左栏那张封面是 fillMaxHeight().aspectRatio(1f) 居中在 32dp 留白里 → 边长 min(半屏宽, 可用高) 减去留白
-    val wideCoverSide = kotlin.math.min(halfW - widePad * 2f, contentH - widePad * 2f).coerceAtLeast(1f)
-    val wideTitleW = (halfW - with(density) {
-        (MorphSpec.WideTitlePadStart + MorphSpec.WideTitlePadEnd).toPx()
-    } - with(density) { MorphSpec.WideTitleIcon.toPx() }).coerceAtLeast(1f)
+    val wideCoverSide = kotlin.math.min(
+        kotlin.math.min(halfW - widePad * 2f, contentH - widePad * 2f),
+        contentH - with(density) { MorphSpec.WideArrowBand.toPx() } * 2f
+    ).coerceAtLeast(1f)
+    // 方形对整宽 = 2×边长 + 间距，整块水平居中 → 左缘 / 封面中心 / 右块起点都从它推
+    val widePairLeft = ((screenW - (wideCoverSide * 2f + wideGap)) / 2f).coerceAtLeast(0f)
+    val wideCoverCx = widePairLeft + wideCoverSide / 2f
+    val wideTitleW = (wideCoverSide - with(density) { MorphSpec.WideMoreButton.toPx() }).coerceAtLeast(1f)
 
     val targetSide = if (wide) wideCoverSide else pageSide
-    val targetCx = if (wide) halfW / 2f else screenW / 2f
+    val targetCx = if (wide) wideCoverCx else screenW / 2f
     val targetCy = if (wide) statusTop + contentH / 2f else pageCy
     val targetRadiusEnd = if (wide) with(density) { MorphSpec.WideCoverRadius.toPx() } else coverRadiusEnd
-    val titleTargetX = if (wide) halfW + with(density) { MorphSpec.WideTitlePadStart.toPx() } else pagePad
-    val titleTargetTop = if (wide) statusTop + with(density) { MorphSpec.WideTitlePadTop.toPx() }
+    val titleTargetX = if (wide) widePairLeft + wideCoverSide + wideGap else pagePad
+    // 标题从封面顶边开始（右块与封面同高、同顶）→ 比旧版顶到状态栏低一截
+    val titleTargetTop = if (wide) statusTop + (contentH - wideCoverSide) / 2f
     else statusTop + pageTopPad
     val titleTargetW = if (wide) wideTitleW else (screenW - pagePad * 2f - pageTitleRight).coerceAtLeast(1f)
     // 双栏里标题不居中于 56dp 行，而是顶部对齐 → 目标行高给 0，插值时从 56dp 收到 0
