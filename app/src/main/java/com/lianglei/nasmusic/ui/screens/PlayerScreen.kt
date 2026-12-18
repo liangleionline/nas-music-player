@@ -1424,7 +1424,8 @@ private fun PlayerWideContent(
                         }
                     }
                     Spacer(Modifier.height(4.dp))
-                    PlayerProgressRow()
+                    // 时间那一行压到与封面底边齐平（补掉字形下伸部那点空隙）
+                    PlayerProgressRow(timeBottomNudge = 3.dp)
                 }
             }
 
@@ -2370,7 +2371,12 @@ private fun TrackInfoRow(label: String, value: String) {
  * 封面/标题/背景/歌词面板不动 → 滑入动画与运行中都不掉帧。
  */
 @Composable
-private fun PlayerProgressRow() {
+private fun PlayerProgressRow(
+    // v1.5.71：时间那一行往下压一点。文字盒子的底边 = 行盒底边，但字形本身离盒底还差一个
+    // 下伸部（13sp ≈ 3dp），所以盒底对齐封面底边时，看着数字还是高了那么一点；
+    // 平板右栏要把时间压在封面底边上，就补这个差值。手机不动。
+    timeBottomNudge: Dp = 0.dp,
+) {
     val pos by PlayerManager.positionMs.collectAsStateWithLifecycle()
     val dur by PlayerManager.durationMs.collectAsStateWithLifecycle()
     Slider(
@@ -2383,7 +2389,7 @@ private fun PlayerProgressRow() {
             inactiveTrackColor = Color.White.copy(alpha = 0.3f)
         )
     )
-    Row(Modifier.fillMaxWidth()) {
+    Row(Modifier.fillMaxWidth().offset(y = timeBottomNudge)) {
         Text(fmtTime(pos), color = Color.White.copy(alpha = 0.8f), fontSize = 13.sp)
         Spacer(Modifier.weight(1f))
         Text(fmtTime(dur), color = Color.White.copy(alpha = 0.8f), fontSize = 13.sp)
