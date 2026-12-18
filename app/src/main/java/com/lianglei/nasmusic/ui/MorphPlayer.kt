@@ -747,8 +747,12 @@ private fun MorphTitle(
             val bandTop = barTop + (targetTop - barTop) * e
             val x = barTextX + (targetX - barTextX) * e
             // 行高：手机页面态是"居中在 56dp 标题行里"，平板双栏是"顶部对齐"（目标行高 0）
-            val rowH = barH + (targetRowH - barH) * e
-            val y = bandTop + (rowH - ph.height) / 2f
+            // v1.5.71 修正：目标行高 0 表示"顶部对齐"，偏移必须是 0；
+            // 若仍按 (rowH - ph.height)/2 算，p=1 时标题会被上提半个文字块（在平板就是 28dp 左右），
+            // 于是"背包"整体凸到封面顶边上方——这就是用户看到的标题还在封面上头。现在按偏移量插值。
+            val offStart = (barH - ph.height) / 2f
+            val offEnd = if (targetRowH > 0f) (targetRowH - ph.height) / 2f else 0f
+            val y = bandTop + offStart + (offEnd - offStart) * e
             layout(w.roundToInt(), h.roundToInt()) {
                 ph.place(x.roundToInt(), y.roundToInt())
             }

@@ -1400,6 +1400,8 @@ private fun PlayerWideContent(
                             onRefreshOnline = onRefreshOnline,
                             lyricFontSp = 24.sp,
                             lyricAnchorUpDp = WIDE_LYRIC_LINE_H / 2f,
+                            // v1.5.71：平板右栏不再留 24dp 左边距，歌词与上方"背包"标题左对齐
+                            lyricSidePad = 0.dp,
                         )
                     }
                 }
@@ -1420,13 +1422,16 @@ private fun PlayerWideContent(
             }
         }
 
-        // 左上角「⌄」：横在封面上方那条空带里垂直居中，水平与封面左缘对齐——离封面远一点，
-        // 也不再挤在封面角上（之前它在左栏的 TopStart，几乎贴着封面）
+        // 左上角「⌄」：横在封面上方那条空带里、靠上放（图标中心落在空带上三分之一处），
+        // 水平与封面左缘对齐——离封面远一点，也不再挤在封面角上
         IconButton(
             onClick = onClose,
             modifier = Modifier.align(Alignment.TopStart).offset(
                 x = (maxWidth - widePairW) / 2f,
-                y = ((wideTopGap - 48.dp) / 2f).coerceAtLeast(0.dp)
+                // 48dp 是按钮高度：空带三分之一处再减去半个按钮 = 图标中心落在带上 1/3
+                y = (wideTopGap / 3f - 24.dp)
+                    .coerceAtLeast(0.dp)
+                    .coerceAtMost((wideTopGap - 48.dp).coerceAtLeast(0.dp))
             )
         ) {
             Icon(
@@ -2371,6 +2376,8 @@ private fun LyricPanelContent(
     // v1.5.58：歌词字号与"当前句锚点上提量"改成参数——手机 20sp/106dp 不变，平板横屏 24sp/126dp
     lyricFontSp: TextUnit = 20.sp,
     lyricAnchorUpDp: Dp = 106.dp,
+    // v1.5.71：歌词左右内缩量。手机保持 24dp；平板右栏传 0，歌词与上方标题左对齐
+    lyricSidePad: Dp = 24.dp,
 ) {
     val pos by PlayerManager.positionMs.collectAsStateWithLifecycle()
     // 歌词整体时间校准（v1.5.55）：正=歌词提前，负=延后；作用于当前句判定与逐字扫色
@@ -2485,7 +2492,7 @@ private fun LyricPanelContent(
                             }
                         }
                     },
-                contentPadding = PaddingValues(start = 24.dp, end = 24.dp, top = topPadDp, bottom = bottomPadDp)
+                contentPadding = PaddingValues(start = lyricSidePad, end = lyricSidePad, top = topPadDp, bottom = bottomPadDp)
             ) {
                 itemsIndexed(lyricGroups, key = { gi, _ -> gi }) { gi, g ->
                     Column(Modifier.fillMaxWidth()) {
@@ -2627,7 +2634,8 @@ private fun LyricPanelContent(
         if (lyricSource.isNotEmpty() && lrcLines.isNotEmpty()) {
             Row(
                 Modifier.align(Alignment.BottomStart)
-                    .padding(start = 8.dp, bottom = 6.dp)
+                    // v1.5.71：跟随 lyricSidePad —— 手机仍是 8dp（文字进 16dp），平板 0（与歌词/标题同一条左缘）
+                    .padding(start = (lyricSidePad - 16.dp).coerceAtLeast(0.dp), bottom = 6.dp)
                     .clip(RoundedCornerShape(8.dp))
                     .background(Color.White.copy(alpha = 0.10f))
                     .clickable { showSourceDialog = true }
