@@ -43,6 +43,7 @@ import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
@@ -91,6 +92,7 @@ import android.widget.Toast
 import com.lianglei.nasmusic.player.PlayMode
 import com.lianglei.nasmusic.player.PlayerManager
 import com.lianglei.nasmusic.ui.PlayerPage
+import com.lianglei.nasmusic.ui.MorphSpec
 import com.lianglei.nasmusic.ui.isWideLayout
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
@@ -1208,6 +1210,10 @@ fun PlayerScreen(
         )
     }
     // 歌曲信息底部弹窗（更多按钮）
+    // v1.5.71：面板开着时让 morph 的封面 / 标题让位——那两块是播放页之后的兄弟节点，
+    // 层级在面板与遮罩之上，不处理就是"封面盖住面板、标题没被压暗"
+    LaunchedEffect(showTrackInfo) { PlayerPage.sheetOpen = showTrackInfo }
+    DisposableEffect(Unit) { onDispose { PlayerPage.sheetOpen = false } }
     if (showTrackInfo && song != null) {
         TrackInfoSheet(song, ctx, onDismiss = { showTrackInfo = false })
     }
@@ -1272,14 +1278,24 @@ private fun PlayerActionRow(
     }
 }
 
+/** v1.5.71 平板歌词窗口：五行行高（24sp 正文行盒 ≈31dp + 组末 27dp 间距 ≈58dp） */
+private val WIDE_LYRIC_LINE_H = 58.dp
+// v1.5.71-pad7：5 → 7。用户反馈这一块上下还有一两行的余量，左边"词 EMBEDDED"那条太靠上；
+// 窗口给到 7 行后整块自然变高（下方还有空间就长、没有就贴着可用高封顶），来源 chip 跟着被压下来。
+// 上限仍是"右栏给歌词留下的可用高"，不会挤到进度条。
+private const val WIDE_LYRIC_LINES = 7
+
 /**
- * 平板横屏播放页（v1.5.58 双栏；v1.5.59 去掉自动收起、封面改 1:1 完整显示）。
+ * 平板横屏播放页（v1.5.58 双栏；v1.5.59 去掉自动收起；v1.5.71 收成"方形对"）。
  *
- * 布局：左侧封面，右侧标题 + 歌词 + 进度 + 控制，两栏等宽常驻。
- * 封面按 1:1 完整显示（ContentScale.Fit，不裁切、也不放大铺满）：多数歌曲没有高清方图，
- * 硬铺全屏既会糊，又会把上下裁掉，观感反而更差；这里只按面板高度缩放到正方形，居中留白。
- * 右侧控制区不自动隐藏——用户明确不需要（封面常驻可见更实用，控制也一直可点）。
- * 左上角「⌄」与返回键同一条路径退出播放页（保留下滑窗口动画）。
+ * 布局（v1.5.71）：左边封面与右边内容块并排，两块的**边长为同一个值**（封面边长），
+ * 整体在页面里水平垂直都居中：
+ *  - 封面按 1:1 完整显示（ContentScale.Fit，不裁切、也不放大铺满）：多数歌曲没有高清方图，
+ *    硬铺全屏既会糊，又会把上下裁掉；尺寸与旧版一致，只是不再占满整个左半屏；
+ *  - 右块宽 = 高 = 封面边长：标题从封面顶边开始（不再顶到状态栏），歌词、进度、控制、
+ *    五个功能键都收在这块方形里，比旧版窄也矮；
+ *  - 歌词只留一个五行窗口，当前句在正中、上下各两行；
+ *  - 左上角「⌄」放在封面上方那条空带里垂直居中，离封面远一点；它与返回键同一条路径退出播放页。
  */
 @Composable
 private fun PlayerWideContent(
@@ -1303,104 +1319,175 @@ private fun PlayerWideContent(
     onMore: () -> Unit,
     onClose: () -> Unit,
 ) {
-    Row(Modifier.fillMaxSize().systemBarsPadding()) {
-        // ---------------- 左：封面（1:1 完整显示，不裁切、不铺满） ----------------
-        Box(
-            Modifier.weight(1f).fillMaxHeight().padding(32.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            val coverPainter = rememberAsyncImagePainter(model = coverModel)
-            var lastCoverPainter by remember { mutableStateOf<Painter?>(null) }
-            val coverLoaded = coverPainter.state is AsyncImagePainter.State.Success
-            if (coverLoaded) lastCoverPainter = coverPainter
-            if (!morphMode) {
-                Image(
-                    painter = if (coverLoaded) coverPainter else (lastCoverPainter ?: coverPainter),
-                    contentDescription = null,
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier.fillMaxHeight().aspectRatio(1f)
-                        .clip(RoundedCornerShape(16.dp))
-                )
+    // v1.5.71（平板 UI 收拢）：左边封面与右边内容块并排成一个"方形对"，方形对下面横着一排按键，
+    // 整块在页面里居中。
+    //  - 封面尺寸仍是 min(半屏宽, 可用高) - 2×32dp，再扣掉底部那排按键的高度；
+    //  - 右块宽 = 高 = 封面边长：标题从封面顶边开始，歌词五行窗口在中间，进度条贴住块底；
+    //  - 三个走带键与 5 个功能键不再叠在右栏里（那一列太窄，三排挤在一起不好看），
+    //    改成方形对下方的一排：左段与封面同宽放功能键，右段与右栏同宽放走带键；
+    //  - 右上角那个竖排「⋮」去掉；功能键那一排里的「⋮」保留（歌曲信息还是从那里进）；
+    //  - 左上角「⌄」在封面上方那条空带的上三分之一处，水平与封面左缘对齐。
+    BoxWithConstraints(Modifier.fillMaxSize().systemBarsPadding(), contentAlignment = Alignment.Center) {
+        val wideRowH = MorphSpec.WideRowH
+        val wideRowGap = MorphSpec.WideRowGap
+        // 封面边长与 MorphPlayer 的 targetSide 同一个公式：宽度按半屏算，
+        // 高度扣掉上下留白、「⌄」空带，以及底部那排按键
+        val wideSide = minOf(
+            (maxWidth / 2f) - MorphSpec.WidePagePad * 2,
+            maxHeight - MorphSpec.WidePagePad * 2 - wideRowH - wideRowGap,
+            maxHeight - MorphSpec.WideArrowBand * 2 - wideRowH - wideRowGap
+        ).coerceAtLeast(160.dp)
+        val widePairW = wideSide * 2 + MorphSpec.WideGap
+        val wideBlockH = wideSide + wideRowGap + wideRowH
+        val wideTopGap = ((maxHeight - wideBlockH) / 2f).coerceAtLeast(0.dp)
+
+        Column(Modifier.width(widePairW)) {
+            Row(Modifier.width(widePairW).height(wideSide)) {
+                // ---------------- 左：封面（1:1 完整显示，不裁切、不铺满；尺寸保持不变） ----------------
+                Box(
+                    // v1.5.71-pad6：把这一格的实测矩形回填给 morph —— 封面就画在这一格上，
+                    // 于是"右栏底边（时间那一行）"和"封面底边"永远同一条线，两套公式各算各的不会再差一条系统栏。
+                    // 只在整页展开、静止时量：收起/拖动过程里这一格是被压扁的，量到的不是页面态的位置
+                    Modifier.size(wideSide).onGloballyPositioned { c ->
+                        val b = c.boundsInRoot()
+                        val full = PlayerPage.fullHeightPx
+                        if (b.width > 240f && full > 0f && !PlayerPage.gestureActive &&
+                            PlayerPage.containerPx >= full - 2f &&
+                            PlayerPage.wideCoverRect != b
+                        ) {
+                            PlayerPage.wideCoverRect = b
+                        }
+                    },
+                    contentAlignment = Alignment.Center
+                ) {
+                    val coverPainter = rememberAsyncImagePainter(model = coverModel)
+                    var lastCoverPainter by remember { mutableStateOf<Painter?>(null) }
+                    val coverLoaded = coverPainter.state is AsyncImagePainter.State.Success
+                    if (coverLoaded) lastCoverPainter = coverPainter
+                    if (!morphMode) {
+                        Image(
+                            painter = if (coverLoaded) coverPainter else (lastCoverPainter ?: coverPainter),
+                            contentDescription = null,
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.fillMaxSize()
+                                .clip(RoundedCornerShape(MorphSpec.WideCoverRadius))
+                        )
+                    }
+                }
+                Spacer(Modifier.width(MorphSpec.WideGap))
+                // ---------------- 右：标题 + 歌词 + 进度（整块与封面同宽同高，常驻显示） ----------------
+                Column(Modifier.size(wideSide)) {
+                    // morph 模式下这两行文字由外面那个节点画（同一个"标题"从小字长大），
+                    // 这里留着占位、透明度归零，右栏的行高与下方歌词位置都不变
+                    Column(
+                        Modifier.fillMaxWidth()
+                            // v1.5.71：把这块文字的真实高度量出来回填给 morph 标题用，
+                            // 让它在这一行里居中时顶边正好压在封面顶边上（不再靠猜 56/58dp）
+                            .onGloballyPositioned { c ->
+                                // 只认"整页展开、手指没在拖"时的实测：收起/半开时右栏被压扁，
+                                // 量到的不是标题块的自然高度（会把 morph 标题往上带）
+                                val h = c.size.height.toFloat()
+                                val full = PlayerPage.fullHeightPx
+                                if (h > 40f && !PlayerPage.gestureActive && full > 0f &&
+                                    PlayerPage.containerPx >= full - 2f &&
+                                    PlayerPage.wideTitleBlockPx != h
+                                ) {
+                                    PlayerPage.wideTitleBlockPx = h
+                                }
+                            }
+                            .then(
+                                if (morphMode) Modifier.graphicsLayer { alpha = 0f } else Modifier
+                            )
+                    ) {
+                        Text(
+                            song?.title ?: "—",
+                            color = Color.White,
+                            fontSize = 30.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            song?.artist ?: "",
+                            color = Color.White.copy(alpha = 0.62f),
+                            fontSize = 16.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Spacer(Modifier.height(6.dp))
+                    // v1.5.71：歌词只留"五行窗口"（当前句在正中、上下各两行），窗口比剩余空间矮时居中留白，
+                    // 不再把十几行全铺满（用户要求少展示几行，但不少于三行）
+                    BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
+                        val lyricWindowH = minOf(maxHeight, WIDE_LYRIC_LINE_H * WIDE_LYRIC_LINES.toFloat())
+                        Box(Modifier.fillMaxWidth().height(lyricWindowH).align(Alignment.Center)) {
+                            // 字号按大屏放大到 24sp（手机端仍 20sp）；锚点上提半行 → 当前句正中
+                            LyricPanelContent(
+                                lrcLines = lrcLines,
+                                lyricSource = lyricSource,
+                                candidates = candidates,
+                                selectedKey = selectedKey,
+                                onlineLoading = onlineLoading,
+                                lyricsLoading = lyricsLoading,
+                                onSelectSource = onSelectSource,
+                                onRefreshOnline = onRefreshOnline,
+                                lyricFontSp = 24.sp,
+                                lyricAnchorUpDp = WIDE_LYRIC_LINE_H / 2f,
+                                // v1.5.71：平板右栏不再留 24dp 左边距，歌词与上方"背包"标题左对齐
+                                lyricSidePad = 0.dp,
+                            )
+                        }
+                    }
+                    Spacer(Modifier.height(4.dp))
+                    // 时间那一行压到与封面底边齐平（补掉字形下伸部那点空隙）
+                    PlayerProgressRow(timeBottomNudge = 3.dp)
+                }
             }
-            IconButton(
-                onClick = onClose,
-                modifier = Modifier.align(Alignment.TopStart)
+
+            // ---------------- 方形对下面那一排按键 ----------------
+            // 左段（与封面同宽）5 个功能键：播放模式 / 定时 / 均衡器 / 歌单 / 更多；
+            // 右段（与右栏同宽）三个走带键：上一首 / 播放暂停 / 下一首
+            Spacer(Modifier.height(wideRowGap))
+            Row(
+                Modifier.width(widePairW).height(wideRowH),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Icon(
-                    Icons.Filled.KeyboardArrowDown,
-                    contentDescription = "收起播放页",
-                    tint = Color.White.copy(alpha = 0.9f),
-                    modifier = Modifier.size(34.dp)
-                )
+                Box(Modifier.width(wideSide).height(wideRowH), contentAlignment = Alignment.Center) {
+                    PlayerActionRow(
+                        playMode = playMode,
+                        sleepUntil = sleepUntil,
+                        remainingSec = remainingSec,
+                        onSleepClick = onSleepClick,
+                        onEqualizer = onEqualizer,
+                        onOpenQueue = onOpenQueue,
+                        onMore = onMore,
+                    )
+                }
+                Spacer(Modifier.width(MorphSpec.WideGap))
+                Box(Modifier.width(wideSide).height(wideRowH), contentAlignment = Alignment.Center) {
+                    PlayerControlsRow()
+                }
             }
         }
-        // ---------------- 右：标题 + 歌词 + 进度 + 控制（常驻显示） ----------------
-        Column(
-            Modifier.weight(1f).fillMaxHeight()
-                .padding(start = 16.dp, end = 28.dp, top = 12.dp, bottom = 10.dp)
+
+        // 左上角「⌄」：横在封面上方那条空带里、靠上放（图标中心落在空带上三分之一处），
+        // 水平与封面左缘对齐——离封面远一点，也不再挤在封面角上
+        IconButton(
+            onClick = onClose,
+            modifier = Modifier.align(Alignment.TopStart).offset(
+                x = (maxWidth - widePairW) / 2f,
+                // 48dp 是按钮高度：空带三分之一处再减去半个按钮 = 图标中心落在带上 1/3
+                y = (wideTopGap / 3f - 24.dp)
+                    .coerceAtLeast(0.dp)
+                    .coerceAtMost((wideTopGap - 48.dp).coerceAtLeast(0.dp))
+            )
         ) {
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                // morph 模式下这两行文字由外面那个节点画（同一个"标题"从小字长大），
-                // 这里留着占位、透明度归零，右栏的行高与下方歌词位置都不变
-                Column(
-                    Modifier.weight(1f).then(
-                        if (morphMode) Modifier.graphicsLayer { alpha = 0f } else Modifier
-                    )
-                ) {
-                    Text(
-                        song?.title ?: "—",
-                        color = Color.White,
-                        fontSize = 30.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        song?.artist ?: "",
-                        color = Color.White.copy(alpha = 0.62f),
-                        fontSize = 16.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-                IconButton(onClick = onMore) {
-                    Icon(
-                        Icons.Filled.MoreVert, null,
-                        tint = Color.White.copy(alpha = 0.85f),
-                        modifier = Modifier.size(24.dp)
-                    )
-                }
-            }
-            Spacer(Modifier.height(4.dp))
-            Box(Modifier.fillMaxWidth().weight(1f)) {
-                // 字号按大屏放大到 24sp（手机端仍 20sp），当前句锚点上提值同步放大，保持"正中偏上两行"
-                LyricPanelContent(
-                    lrcLines = lrcLines,
-                    lyricSource = lyricSource,
-                    candidates = candidates,
-                    selectedKey = selectedKey,
-                    onlineLoading = onlineLoading,
-                    lyricsLoading = lyricsLoading,
-                    onSelectSource = onSelectSource,
-                    onRefreshOnline = onRefreshOnline,
-                    lyricFontSp = 24.sp,
-                    lyricAnchorUpDp = 126.dp,
-                )
-            }
-            Spacer(Modifier.height(4.dp))
-            PlayerProgressRow()
-            Spacer(Modifier.height(2.dp))
-            PlayerControlsRow()
-            Spacer(Modifier.height(2.dp))
-            PlayerActionRow(
-                playMode = playMode,
-                sleepUntil = sleepUntil,
-                remainingSec = remainingSec,
-                onSleepClick = onSleepClick,
-                onEqualizer = onEqualizer,
-                onOpenQueue = onOpenQueue,
-                onMore = onMore,
+            Icon(
+                Icons.Filled.KeyboardArrowDown,
+                contentDescription = "收起播放页",
+                tint = Color.White.copy(alpha = 0.9f),
+                modifier = Modifier.size(36.dp)
             )
         }
     }
@@ -2300,7 +2387,12 @@ private fun TrackInfoRow(label: String, value: String) {
  * 封面/标题/背景/歌词面板不动 → 滑入动画与运行中都不掉帧。
  */
 @Composable
-private fun PlayerProgressRow() {
+private fun PlayerProgressRow(
+    // v1.5.71：时间那一行往下压一点。文字盒子的底边 = 行盒底边，但字形本身离盒底还差一个
+    // 下伸部（13sp ≈ 3dp），所以盒底对齐封面底边时，看着数字还是高了那么一点；
+    // 平板右栏要把时间压在封面底边上，就补这个差值。手机不动。
+    timeBottomNudge: Dp = 0.dp,
+) {
     val pos by PlayerManager.positionMs.collectAsStateWithLifecycle()
     val dur by PlayerManager.durationMs.collectAsStateWithLifecycle()
     Slider(
@@ -2313,7 +2405,7 @@ private fun PlayerProgressRow() {
             inactiveTrackColor = Color.White.copy(alpha = 0.3f)
         )
     )
-    Row(Modifier.fillMaxWidth()) {
+    Row(Modifier.fillMaxWidth().offset(y = timeBottomNudge)) {
         Text(fmtTime(pos), color = Color.White.copy(alpha = 0.8f), fontSize = 13.sp)
         Spacer(Modifier.weight(1f))
         Text(fmtTime(dur), color = Color.White.copy(alpha = 0.8f), fontSize = 13.sp)
@@ -2338,6 +2430,8 @@ private fun LyricPanelContent(
     // v1.5.58：歌词字号与"当前句锚点上提量"改成参数——手机 20sp/106dp 不变，平板横屏 24sp/126dp
     lyricFontSp: TextUnit = 20.sp,
     lyricAnchorUpDp: Dp = 106.dp,
+    // v1.5.71：歌词左右内缩量。手机保持 24dp；平板右栏传 0，歌词与上方标题左对齐
+    lyricSidePad: Dp = 24.dp,
 ) {
     val pos by PlayerManager.positionMs.collectAsStateWithLifecycle()
     // 歌词整体时间校准（v1.5.55）：正=歌词提前，负=延后；作用于当前句判定与逐字扫色
@@ -2452,7 +2546,7 @@ private fun LyricPanelContent(
                             }
                         }
                     },
-                contentPadding = PaddingValues(start = 24.dp, end = 24.dp, top = topPadDp, bottom = bottomPadDp)
+                contentPadding = PaddingValues(start = lyricSidePad, end = lyricSidePad, top = topPadDp, bottom = bottomPadDp)
             ) {
                 itemsIndexed(lyricGroups, key = { gi, _ -> gi }) { gi, g ->
                     Column(Modifier.fillMaxWidth()) {
@@ -2594,7 +2688,8 @@ private fun LyricPanelContent(
         if (lyricSource.isNotEmpty() && lrcLines.isNotEmpty()) {
             Row(
                 Modifier.align(Alignment.BottomStart)
-                    .padding(start = 8.dp, bottom = 6.dp)
+                    // v1.5.71：跟随 lyricSidePad —— 手机仍是 8dp（文字进 16dp），平板 0（与歌词/标题同一条左缘）
+                    .padding(start = (lyricSidePad - 16.dp).coerceAtLeast(0.dp), bottom = 6.dp)
                     .clip(RoundedCornerShape(8.dp))
                     .background(Color.White.copy(alpha = 0.10f))
                     .clickable { showSourceDialog = true }

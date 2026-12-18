@@ -6,6 +6,7 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearOutSlowInEasing
 import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -121,14 +122,18 @@ internal object MorphSpec {
     val PageTitleRight = 38.dp
 
     // ---------------- 平板横屏双栏播放页（PlayerWideContent 的原排版，只用来算 morph 的目标几何） ----------------
-    /** 左栏封面的四周留白 */
+    /** 双栏"方形对"离屏幕边的留白（封面尺寸 = min(半屏宽, 可用高) - 2×该值） */
     val WidePagePad = 32.dp
-    /** 右栏内边距：start 16 / end 28 / top 12（与 PlayerWideContent 一致） */
-    val WideTitlePadStart = 16.dp
-    val WideTitlePadEnd = 28.dp
-    val WideTitlePadTop = 12.dp
-    /** 右栏标题右侧还有一个 48dp 的 MoreVert */
-    val WideTitleIcon = 48.dp
+    /** v1.5.71：封面与右侧内容块之间的间距 */
+    val WideGap = 32.dp
+    /** v1.5.71：封面上方给「⌄」留的空带——高度紧张时优先保证这条带子，不让「⌄」贴到封面上 */
+    val WideArrowBand = 56.dp
+    /** v1.5.71：方形对下面那一排按键的高度（左段 5 个功能键、右段三个走带键） */
+    val WideRowH = 56.dp
+    /** v1.5.71：方形对与下面那排按键之间的间距 */
+    val WideRowGap = 12.dp
+    /** 右栏标题块（标题 30sp + 4dp + 歌手 16sp）高度的兜底值；真值由 PlayerScreen 量出来回填 */
+    val WideTitleBlockFallback = 58.dp
     val WideCoverRadius = 16.dp
     const val WideTitleSp = 30f
     const val WideArtistSp = 16f
@@ -206,26 +211,53 @@ internal fun MorphPlayerHost() {
     val coverRadiusStart = with(density) { MorphSpec.BarCoverRadius.toPx() }
     val coverRadiusEnd = with(density) { MorphSpec.PageCoverRadius.toPx() }
 
-    // ---- 目标落点：手机单栏 vs 平板双栏（平板那套按 PlayerWideContent 的排版算，那边排版不动）----
+    // ---- 目标落点：手机单栏 vs 平板双栏（平板那套按 PlayerWideContent 的排版算）----
+    // v1.5.71：平板收成"方形对"——封面与右块边长相同、并排居中，封面尺寸公式不变。
     val widePad = with(density) { MorphSpec.WidePagePad.toPx() }
+    val wideGap = with(density) { MorphSpec.WideGap.toPx() }
     val contentH = (screenH - statusTop - navBottom).coerceAtLeast(1f)
     val halfW = screenW / 2f
-    // 左栏那张封面是 fillMaxHeight().aspectRatio(1f) 居中在 32dp 留白里 → 边长 min(半屏宽, 可用高) 减去留白
-    val wideCoverSide = kotlin.math.min(halfW - widePad * 2f, contentH - widePad * 2f).coerceAtLeast(1f)
-    val wideTitleW = (halfW - with(density) {
-        (MorphSpec.WideTitlePadStart + MorphSpec.WideTitlePadEnd).toPx()
-    } - with(density) { MorphSpec.WideTitleIcon.toPx() }).coerceAtLeast(1f)
+    // v1.5.71：方形对下面还有一排按键，算封面边长时要把这排的高度一起扣掉
+    val wideRowH = with(density) { MorphSpec.WideRowH.toPx() }
+    val wideRowGap = with(density) { MorphSpec.WideRowGap.toPx() }
+    // 兜底几何（还没量到版面那一格时用）：按屏幕参数反推
+    val wideSideCalc = kotlin.math.min(
+        kotlin.math.min(halfW - widePad * 2f, contentH - widePad * 2f - wideRowH - wideRowGap),
+        contentH - with(density) { MorphSpec.WideArrowBand.toPx() } * 2f - wideRowH - wideRowGap
+    ).coerceAtLeast(1f)
+    // 方形对整宽 = 2×边长 + 间距，整块水平居中 → 左缘 / 封面中心 / 右块起点都从它推
+    val wideLeftCalc = ((screenW - (wideSideCalc * 2f + wideGap)) / 2f).coerceAtLeast(0f)
+    val wideBlockHCalc = wideSideCalc + wideRowGap + wideRowH
+    val wideTopCalc = statusTop + (contentH - wideBlockHCalc) / 2f
+
+    // v1.5.71-pad6：优先用版面里那一格的实测矩形（PlayerWideContent 回填）。
+    // 上面那套公式和版面各自按自己的口径算可用高度，两边会差出一条系统栏 ——
+    // 差出来的那几十 dp 全落在右栏底边（时间那一行）上，数字就掉到封面底边下面去了。
+    // 照着版面实测画，封面底边 / 右栏底边 / 标题顶边永远是同一条线。
+    val wideMeasured = PlayerPage.wideCoverRect
+    val wideCoverSide = wideMeasured?.width?.takeIf { it > 1f } ?: wideSideCalc
+    val widePairLeft = wideMeasured?.let { it.left - PlayerPage.layerOrigin.x } ?: wideLeftCalc
+    val widePairTop = wideMeasured?.let { it.top - PlayerPage.layerOrigin.y } ?: wideTopCalc
+    val wideCoverCx = widePairLeft + wideCoverSide / 2f
+    // 右上角那个竖排「更多」去掉了，标题占满右栏宽度
+    val wideTitleW = wideCoverSide
 
     val targetSide = if (wide) wideCoverSide else pageSide
-    val targetCx = if (wide) halfW / 2f else screenW / 2f
-    val targetCy = if (wide) statusTop + contentH / 2f else pageCy
+    val targetCx = if (wide) wideCoverCx else screenW / 2f
+    val targetCy = if (wide) widePairTop + wideCoverSide / 2f else pageCy
     val targetRadiusEnd = if (wide) with(density) { MorphSpec.WideCoverRadius.toPx() } else coverRadiusEnd
-    val titleTargetX = if (wide) halfW + with(density) { MorphSpec.WideTitlePadStart.toPx() } else pagePad
-    val titleTargetTop = if (wide) statusTop + with(density) { MorphSpec.WideTitlePadTop.toPx() }
+    val titleTargetX = if (wide) widePairLeft + wideCoverSide + wideGap else pagePad
+    // 标题从封面顶边开始（右块与封面同高、同顶）→ 比旧版顶到状态栏低一截
+    val titleTargetTop = if (wide) widePairTop
     else statusTop + pageTopPad
     val titleTargetW = if (wide) wideTitleW else (screenW - pagePad * 2f - pageTitleRight).coerceAtLeast(1f)
-    // 双栏里标题不居中于 56dp 行，而是顶部对齐 → 目标行高给 0，插值时从 56dp 收到 0
-    val titleTargetRowH = if (wide) 0f else pageTitleRow
+    // 平板：标题块（标题 + 歌手）在右栏里的实测高度，由 PlayerWideContent 量出来回填。
+    // 文字块被"居中在 rowH 里"，所以 rowH 给成它自己的高度，顶边就正好落在 bandTop（= 封面顶边）上。
+    // 之前在平板传 0，等于让它居中在一条没有高度的行里，标题会被抬到最后 build 里跑到了歌词下方。
+    val titleTargetRowH = if (wide) {
+        PlayerPage.wideTitleBlockPx.takeIf { it > 0f }
+            ?: with(density) { MorphSpec.WideTitleBlockFallback.toPx() }
+    } else pageTitleRow
     val titleSpEnd = if (wide) MorphSpec.WideTitleSp else MorphSpec.PageTitleSp
     val artistSpEnd = if (wide) MorphSpec.WideArtistSp else MorphSpec.PageArtistSp
 
@@ -239,6 +271,15 @@ internal fun MorphPlayerHost() {
     val controlsOn = true
     val barButtonsOn by remember { derivedStateOf { PlayerPage.progress < 0.34f } }
     val blocking = PlayerPage.blocking
+
+    // v1.5.71：歌曲信息面板弹出来时，封面 / 标题这两块必须让位。
+    // 它们是播放页之后的兄弟节点，层级天然在页面内容（含面板与遮罩）之上，
+    // 不处理就会看到"封面把面板压住""标题特别亮、不像在遮罩底下"。
+    val sheetAlpha by animateFloatAsState(
+        targetValue = if (PlayerPage.sheetOpen) 0f else 1f,
+        animationSpec = tween(160),
+        label = "morphSheetHide"
+    )
 
     val ctx = LocalContext.current
     val activity = ctx as? Activity
@@ -489,6 +530,7 @@ internal fun MorphPlayerHost() {
                 radiusStart = coverRadiusStart,
                 radiusEnd = targetRadiusEnd,
                 fitInside = wide,
+                sheetAlpha = sheetAlpha,
             )
 
             // 2.3 唯一那份标题 / 歌手：从"封面右边"长到页面里的标题位（手机顶部 / 平板右栏）
@@ -511,6 +553,7 @@ internal fun MorphPlayerHost() {
                 barArtistColor = onBarDim,
                 dragPx = dragPx,
                 hintOn = hintOn,
+                sheetAlpha = sheetAlpha,
             )
 
             // 2.4 播放条右侧两个按钮：只在播放条状态存在，随面板洗色淡出
@@ -577,6 +620,8 @@ private fun MorphCover(
     radiusStart: Float,
     radiusEnd: Float,
     fitInside: Boolean,
+    /** 歌曲信息面板打开时淡出（它画在面板之上，不淡出就会把面板压住） */
+    sheetAlpha: Float = 1f,
 ) {
     // 换歌时原地交叉溶解（不位移、不缩放），与播放条原来的处理一致
     val key = song?.let { "${it.id}|${it.coverId}|${it.albumId}" } ?: ""
@@ -645,6 +690,8 @@ private fun MorphCover(
                     clip = true
                     // 播放页里左滑封面时，外面这张封面跟着滑走（歌词从右边进来）
                     translationX = PlayerPage.coverSlidePx
+                    // 歌曲信息面板开着时整块淡出（它层级在面板之上）
+                    alpha = sheetAlpha
                 }
         ) {
             previous?.let {
@@ -692,6 +739,8 @@ private fun MorphTitle(
     barArtistColor: Color,
     dragPx: Float,
     hintOn: Boolean,
+    /** 歌曲信息面板打开时淡出（它画在面板之上） */
+    sheetAlpha: Float = 1f,
 ) {
     val titleSp by remember {
         derivedStateOf {
@@ -740,7 +789,11 @@ private fun MorphTitle(
             val barTop = 0f
             val bandTop = barTop + (targetTop - barTop) * e
             val x = barTextX + (targetX - barTextX) * e
-            // 行高：手机页面态是"居中在 56dp 标题行里"，平板双栏是"顶部对齐"（目标行高 0）
+            // 行高：手机页面态是"居中在 56dp 标题行里"，平板是"居中在标题块自己的高度里"（= 顶部对齐）。
+            // 注意 ph 是那个 fillMaxSize 的内层 Box（高度 = 整屏），文字在里面垂直居中，
+            // 所以"文字中心 = bandTop + rowH/2"，rowH 给多少就决定了文字块落在哪儿：
+            //   rowH = 56dp（播放条/手机标题行）→ 居中在 56dp 条里；
+            //   rowH = 标题块实测高度（平板）→ 文字块顶边正好压在 bandTop 上。
             val rowH = barH + (targetRowH - barH) * e
             val y = bandTop + (rowH - ph.height) / 2f
             layout(w.roundToInt(), h.roundToInt()) {
@@ -748,7 +801,7 @@ private fun MorphTitle(
             }
         }
     ) {
-        Box(Modifier.fillMaxSize().clipToBounds(), contentAlignment = Alignment.CenterStart) {
+        Box(Modifier.fillMaxSize().graphicsLayer { alpha = sheetAlpha }.clipToBounds(), contentAlignment = Alignment.CenterStart) {
             Column(
                 Modifier
                     .fillMaxWidth()
