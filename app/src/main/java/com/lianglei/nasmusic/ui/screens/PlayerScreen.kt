@@ -1209,6 +1209,10 @@ fun PlayerScreen(
         )
     }
     // 歌曲信息底部弹窗（更多按钮）
+    // v1.5.71：面板开着时让 morph 的封面 / 标题让位——那两块是播放页之后的兄弟节点，
+    // 层级在面板与遮罩之上，不处理就是"封面盖住面板、标题没被压暗"
+    LaunchedEffect(showTrackInfo) { PlayerPage.sheetOpen = showTrackInfo }
+    DisposableEffect(Unit) { onDispose { PlayerPage.sheetOpen = false } }
     if (showTrackInfo && song != null) {
         TrackInfoSheet(song, ctx, onDismiss = { showTrackInfo = false })
     }
@@ -1311,49 +1315,56 @@ private fun PlayerWideContent(
     onMore: () -> Unit,
     onClose: () -> Unit,
 ) {
-    // v1.5.71（平板 UI 收拢）：左边封面与右边内容块并排成一个"方形对"，整体在页面里居中。
-    //  - 封面尺寸不变（仍是 min(半屏宽, 可用高) - 2×32dp），只是不再占满整个左半屏；
-    //  - 右块宽 = 高 = 封面边长：标题不再顶到状态栏（从封面顶边开始），整块比原来窄、比原来低；
-    //  - 歌词只留一个五行窗口（见 WIDE_LYRIC_LINES），当前句在正中；
-    //  - 左上角「⌄」挪到封面上方那条空带里垂直居中，离封面远一点。
+    // v1.5.71（平板 UI 收拢）：左边封面与右边内容块并排成一个"方形对"，方形对下面横着一排按键，
+    // 整块在页面里居中。
+    //  - 封面尺寸仍是 min(半屏宽, 可用高) - 2×32dp，再扣掉底部那排按键的高度；
+    //  - 右块宽 = 高 = 封面边长：标题从封面顶边开始，歌词五行窗口在中间，进度条贴住块底；
+    //  - 三个走带键与 5 个功能键不再叠在右栏里（那一列太窄，三排挤在一起不好看），
+    //    改成方形对下方的一排：左段与封面同宽放功能键，右段与右栏同宽放走带键；
+    //  - 右上角那个竖排「⋮」去掉；功能键那一排里的「⋮」保留（歌曲信息还是从那里进）；
+    //  - 左上角「⌄」在封面上方那条空带的上三分之一处，水平与封面左缘对齐。
     BoxWithConstraints(Modifier.fillMaxSize().systemBarsPadding(), contentAlignment = Alignment.Center) {
-        // 封面边长与 MorphPlayer 的 targetSide 同一个公式：宽度按半屏算、高度再让出上方那条「⌄」空带
+        val wideRowH = MorphSpec.WideRowH
+        val wideRowGap = MorphSpec.WideRowGap
+        // 封面边长与 MorphPlayer 的 targetSide 同一个公式：宽度按半屏算，
+        // 高度扣掉上下留白、「⌄」空带，以及底部那排按键
         val wideSide = minOf(
             (maxWidth / 2f) - MorphSpec.WidePagePad * 2,
-            maxHeight - MorphSpec.WidePagePad * 2,
-            maxHeight - MorphSpec.WideArrowBand * 2
+            maxHeight - MorphSpec.WidePagePad * 2 - wideRowH - wideRowGap,
+            maxHeight - MorphSpec.WideArrowBand * 2 - wideRowH - wideRowGap
         ).coerceAtLeast(160.dp)
         val widePairW = wideSide * 2 + MorphSpec.WideGap
-        val wideTopGap = ((maxHeight - wideSide) / 2f).coerceAtLeast(0.dp)
+        val wideBlockH = wideSide + wideRowGap + wideRowH
+        val wideTopGap = ((maxHeight - wideBlockH) / 2f).coerceAtLeast(0.dp)
 
-        Row(Modifier.width(widePairW).height(wideSide)) {
-            // ---------------- 左：封面（1:1 完整显示，不裁切、不铺满；尺寸保持不变） ----------------
-            Box(
-                Modifier.size(wideSide),
-                contentAlignment = Alignment.Center
-            ) {
-                val coverPainter = rememberAsyncImagePainter(model = coverModel)
-                var lastCoverPainter by remember { mutableStateOf<Painter?>(null) }
-                val coverLoaded = coverPainter.state is AsyncImagePainter.State.Success
-                if (coverLoaded) lastCoverPainter = coverPainter
-                if (!morphMode) {
-                    Image(
-                        painter = if (coverLoaded) coverPainter else (lastCoverPainter ?: coverPainter),
-                        contentDescription = null,
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier.fillMaxSize()
-                            .clip(RoundedCornerShape(MorphSpec.WideCoverRadius))
-                    )
+        Column(Modifier.width(widePairW)) {
+            Row(Modifier.width(widePairW).height(wideSide)) {
+                // ---------------- 左：封面（1:1 完整显示，不裁切、不铺满；尺寸保持不变） ----------------
+                Box(
+                    Modifier.size(wideSide),
+                    contentAlignment = Alignment.Center
+                ) {
+                    val coverPainter = rememberAsyncImagePainter(model = coverModel)
+                    var lastCoverPainter by remember { mutableStateOf<Painter?>(null) }
+                    val coverLoaded = coverPainter.state is AsyncImagePainter.State.Success
+                    if (coverLoaded) lastCoverPainter = coverPainter
+                    if (!morphMode) {
+                        Image(
+                            painter = if (coverLoaded) coverPainter else (lastCoverPainter ?: coverPainter),
+                            contentDescription = null,
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.fillMaxSize()
+                                .clip(RoundedCornerShape(MorphSpec.WideCoverRadius))
+                        )
+                    }
                 }
-            }
-            Spacer(Modifier.width(MorphSpec.WideGap))
-            // ---------------- 右：标题 + 歌词 + 进度 + 控制（整块与封面同宽同高，常驻显示） ----------------
-            Column(Modifier.size(wideSide)) {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Spacer(Modifier.width(MorphSpec.WideGap))
+                // ---------------- 右：标题 + 歌词 + 进度（整块与封面同宽同高，常驻显示） ----------------
+                Column(Modifier.size(wideSide)) {
                     // morph 模式下这两行文字由外面那个节点画（同一个"标题"从小字长大），
                     // 这里留着占位、透明度归零，右栏的行高与下方歌词位置都不变
                     Column(
-                        Modifier.weight(1f)
+                        Modifier.fillMaxWidth()
                             // v1.5.71：把这块文字的真实高度量出来回填给 morph 标题用，
                             // 让它在这一行里居中时顶边正好压在封面顶边上（不再靠猜 56/58dp）
                             .onGloballyPositioned { c ->
@@ -1389,51 +1400,57 @@ private fun PlayerWideContent(
                             overflow = TextOverflow.Ellipsis
                         )
                     }
-                    IconButton(onClick = onMore, modifier = Modifier.size(MorphSpec.WideMoreButton)) {
-                        Icon(
-                            Icons.Filled.MoreVert, null,
-                            tint = Color.White.copy(alpha = 0.85f),
-                            modifier = Modifier.size(24.dp)
-                        )
+                    Spacer(Modifier.height(6.dp))
+                    // v1.5.71：歌词只留"五行窗口"（当前句在正中、上下各两行），窗口比剩余空间矮时居中留白，
+                    // 不再把十几行全铺满（用户要求少展示几行，但不少于三行）
+                    BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
+                        val lyricWindowH = minOf(maxHeight, WIDE_LYRIC_LINE_H * WIDE_LYRIC_LINES.toFloat())
+                        Box(Modifier.fillMaxWidth().height(lyricWindowH).align(Alignment.Center)) {
+                            // 字号按大屏放大到 24sp（手机端仍 20sp）；锚点上提半行 → 当前句正中
+                            LyricPanelContent(
+                                lrcLines = lrcLines,
+                                lyricSource = lyricSource,
+                                candidates = candidates,
+                                selectedKey = selectedKey,
+                                onlineLoading = onlineLoading,
+                                lyricsLoading = lyricsLoading,
+                                onSelectSource = onSelectSource,
+                                onRefreshOnline = onRefreshOnline,
+                                lyricFontSp = 24.sp,
+                                lyricAnchorUpDp = WIDE_LYRIC_LINE_H / 2f,
+                                // v1.5.71：平板右栏不再留 24dp 左边距，歌词与上方"背包"标题左对齐
+                                lyricSidePad = 0.dp,
+                            )
+                        }
                     }
+                    Spacer(Modifier.height(4.dp))
+                    PlayerProgressRow()
                 }
-                Spacer(Modifier.height(6.dp))
-                // v1.5.71：歌词只留"五行窗口"（当前句在正中、上下各两行），窗口比剩余空间矮时居中留白，
-                // 不再把十几行全铺满（用户要求少展示几行，但不少于三行）
-                BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
-                    val lyricWindowH = minOf(maxHeight, WIDE_LYRIC_LINE_H * WIDE_LYRIC_LINES.toFloat())
-                    Box(Modifier.fillMaxWidth().height(lyricWindowH).align(Alignment.Center)) {
-                        // 字号按大屏放大到 24sp（手机端仍 20sp）；锚点上提半行 → 当前句正中
-                        LyricPanelContent(
-                            lrcLines = lrcLines,
-                            lyricSource = lyricSource,
-                            candidates = candidates,
-                            selectedKey = selectedKey,
-                            onlineLoading = onlineLoading,
-                            lyricsLoading = lyricsLoading,
-                            onSelectSource = onSelectSource,
-                            onRefreshOnline = onRefreshOnline,
-                            lyricFontSp = 24.sp,
-                            lyricAnchorUpDp = WIDE_LYRIC_LINE_H / 2f,
-                            // v1.5.71：平板右栏不再留 24dp 左边距，歌词与上方"背包"标题左对齐
-                            lyricSidePad = 0.dp,
-                        )
-                    }
+            }
+
+            // ---------------- 方形对下面那一排按键 ----------------
+            // 左段（与封面同宽）5 个功能键：播放模式 / 定时 / 均衡器 / 歌单 / 更多；
+            // 右段（与右栏同宽）三个走带键：上一首 / 播放暂停 / 下一首
+            Spacer(Modifier.height(wideRowGap))
+            Row(
+                Modifier.width(widePairW).height(wideRowH),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Box(Modifier.width(wideSide).height(wideRowH), contentAlignment = Alignment.Center) {
+                    PlayerActionRow(
+                        playMode = playMode,
+                        sleepUntil = sleepUntil,
+                        remainingSec = remainingSec,
+                        onSleepClick = onSleepClick,
+                        onEqualizer = onEqualizer,
+                        onOpenQueue = onOpenQueue,
+                        onMore = onMore,
+                    )
                 }
-                Spacer(Modifier.height(4.dp))
-                PlayerProgressRow()
-                Spacer(Modifier.height(2.dp))
-                PlayerControlsRow()
-                Spacer(Modifier.height(2.dp))
-                PlayerActionRow(
-                    playMode = playMode,
-                    sleepUntil = sleepUntil,
-                    remainingSec = remainingSec,
-                    onSleepClick = onSleepClick,
-                    onEqualizer = onEqualizer,
-                    onOpenQueue = onOpenQueue,
-                    onMore = onMore,
-                )
+                Spacer(Modifier.width(MorphSpec.WideGap))
+                Box(Modifier.width(wideSide).height(wideRowH), contentAlignment = Alignment.Center) {
+                    PlayerControlsRow()
+                }
             }
         }
 

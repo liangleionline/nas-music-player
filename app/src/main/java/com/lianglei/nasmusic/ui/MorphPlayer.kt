@@ -6,6 +6,7 @@ import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearOutSlowInEasing
 import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -127,8 +128,10 @@ internal object MorphSpec {
     val WideGap = 32.dp
     /** v1.5.71：封面上方给「⌄」留的空带——高度紧张时优先保证这条带子，不让「⌄」贴到封面上 */
     val WideArrowBand = 56.dp
-    /** 右块标题行右侧的「更多」按钮占位 */
-    val WideMoreButton = 48.dp
+    /** v1.5.71：方形对下面那一排按键的高度（左段 5 个功能键、右段三个走带键） */
+    val WideRowH = 56.dp
+    /** v1.5.71：方形对与下面那排按键之间的间距 */
+    val WideRowGap = 12.dp
     /** 右栏标题块（标题 30sp + 4dp + 歌手 16sp）高度的兜底值；真值由 PlayerScreen 量出来回填 */
     val WideTitleBlockFallback = 58.dp
     val WideCoverRadius = 16.dp
@@ -214,22 +217,29 @@ internal fun MorphPlayerHost() {
     val wideGap = with(density) { MorphSpec.WideGap.toPx() }
     val contentH = (screenH - statusTop - navBottom).coerceAtLeast(1f)
     val halfW = screenW / 2f
+    // v1.5.71：方形对下面还有一排按键，算封面边长时要把这排的高度一起扣掉
+    val wideRowH = with(density) { MorphSpec.WideRowH.toPx() }
+    val wideRowGap = with(density) { MorphSpec.WideRowGap.toPx() }
     val wideCoverSide = kotlin.math.min(
-        kotlin.math.min(halfW - widePad * 2f, contentH - widePad * 2f),
-        contentH - with(density) { MorphSpec.WideArrowBand.toPx() } * 2f
+        kotlin.math.min(halfW - widePad * 2f, contentH - widePad * 2f - wideRowH - wideRowGap),
+        contentH - with(density) { MorphSpec.WideArrowBand.toPx() } * 2f - wideRowH - wideRowGap
     ).coerceAtLeast(1f)
     // 方形对整宽 = 2×边长 + 间距，整块水平居中 → 左缘 / 封面中心 / 右块起点都从它推
     val widePairLeft = ((screenW - (wideCoverSide * 2f + wideGap)) / 2f).coerceAtLeast(0f)
     val wideCoverCx = widePairLeft + wideCoverSide / 2f
-    val wideTitleW = (wideCoverSide - with(density) { MorphSpec.WideMoreButton.toPx() }).coerceAtLeast(1f)
+    // 右上角那个竖排「更多」去掉了，标题占满右栏宽度
+    val wideTitleW = wideCoverSide
+    // 整块（方形对 + 间距 + 按键排）在内容区里垂直居中 → 方形对顶边 / 封面中心都从它推
+    val wideBlockH = wideCoverSide + wideRowGap + wideRowH
+    val widePairTop = statusTop + (contentH - wideBlockH) / 2f
 
     val targetSide = if (wide) wideCoverSide else pageSide
     val targetCx = if (wide) wideCoverCx else screenW / 2f
-    val targetCy = if (wide) statusTop + contentH / 2f else pageCy
+    val targetCy = if (wide) widePairTop + wideCoverSide / 2f else pageCy
     val targetRadiusEnd = if (wide) with(density) { MorphSpec.WideCoverRadius.toPx() } else coverRadiusEnd
     val titleTargetX = if (wide) widePairLeft + wideCoverSide + wideGap else pagePad
     // 标题从封面顶边开始（右块与封面同高、同顶）→ 比旧版顶到状态栏低一截
-    val titleTargetTop = if (wide) statusTop + (contentH - wideCoverSide) / 2f
+    val titleTargetTop = if (wide) widePairTop
     else statusTop + pageTopPad
     val titleTargetW = if (wide) wideTitleW else (screenW - pagePad * 2f - pageTitleRight).coerceAtLeast(1f)
     // 平板：标题块（标题 + 歌手）在右栏里的实测高度，由 PlayerWideContent 量出来回填。
@@ -252,6 +262,15 @@ internal fun MorphPlayerHost() {
     val controlsOn = true
     val barButtonsOn by remember { derivedStateOf { PlayerPage.progress < 0.34f } }
     val blocking = PlayerPage.blocking
+
+    // v1.5.71：歌曲信息面板弹出来时，封面 / 标题这两块必须让位。
+    // 它们是播放页之后的兄弟节点，层级天然在页面内容（含面板与遮罩）之上，
+    // 不处理就会看到"封面把面板压住""标题特别亮、不像在遮罩底下"。
+    val sheetAlpha by animateFloatAsState(
+        targetValue = if (PlayerPage.sheetOpen) 0f else 1f,
+        animationSpec = tween(160),
+        label = "morphSheetHide"
+    )
 
     val ctx = LocalContext.current
     val activity = ctx as? Activity
@@ -502,6 +521,7 @@ internal fun MorphPlayerHost() {
                 radiusStart = coverRadiusStart,
                 radiusEnd = targetRadiusEnd,
                 fitInside = wide,
+                sheetAlpha = sheetAlpha,
             )
 
             // 2.3 唯一那份标题 / 歌手：从"封面右边"长到页面里的标题位（手机顶部 / 平板右栏）
@@ -524,6 +544,7 @@ internal fun MorphPlayerHost() {
                 barArtistColor = onBarDim,
                 dragPx = dragPx,
                 hintOn = hintOn,
+                sheetAlpha = sheetAlpha,
             )
 
             // 2.4 播放条右侧两个按钮：只在播放条状态存在，随面板洗色淡出
@@ -590,6 +611,8 @@ private fun MorphCover(
     radiusStart: Float,
     radiusEnd: Float,
     fitInside: Boolean,
+    /** 歌曲信息面板打开时淡出（它画在面板之上，不淡出就会把面板压住） */
+    sheetAlpha: Float = 1f,
 ) {
     // 换歌时原地交叉溶解（不位移、不缩放），与播放条原来的处理一致
     val key = song?.let { "${it.id}|${it.coverId}|${it.albumId}" } ?: ""
@@ -658,6 +681,8 @@ private fun MorphCover(
                     clip = true
                     // 播放页里左滑封面时，外面这张封面跟着滑走（歌词从右边进来）
                     translationX = PlayerPage.coverSlidePx
+                    // 歌曲信息面板开着时整块淡出（它层级在面板之上）
+                    alpha = sheetAlpha
                 }
         ) {
             previous?.let {
@@ -705,6 +730,8 @@ private fun MorphTitle(
     barArtistColor: Color,
     dragPx: Float,
     hintOn: Boolean,
+    /** 歌曲信息面板打开时淡出（它画在面板之上） */
+    sheetAlpha: Float = 1f,
 ) {
     val titleSp by remember {
         derivedStateOf {
@@ -765,7 +792,7 @@ private fun MorphTitle(
             }
         }
     ) {
-        Box(Modifier.fillMaxSize().clipToBounds(), contentAlignment = Alignment.CenterStart) {
+        Box(Modifier.fillMaxSize().graphicsLayer { alpha = sheetAlpha }.clipToBounds(), contentAlignment = Alignment.CenterStart) {
             Column(
                 Modifier
                     .fillMaxWidth()

@@ -128,6 +128,15 @@ internal object PlayerPage {
      */
     internal var wideTitleBlockPx by mutableFloatStateOf(0f)
 
+    /**
+     * 播放页里的浮层（歌曲信息面板）是否正在显示。
+     *
+     * morph 的封面与标题是播放页**之后**画的兄弟节点，层级天然在页面内容之上：
+     * 面板弹出来时，遮罩只能压暗页面内容，压不暗这两块，于是看上去"封面把面板盖住了"、
+     * "标题特别亮、不像在遮罩下面"。所以面板一开就让这两块让位（淡出）。
+     */
+    internal var sheetOpen by mutableStateOf(false)
+
     /** 单控件容器此刻的真实高度（px）：判断底部那排控件是不是被压扁着量的，要用它 */
     @Volatile
     internal var containerPx = 0f
