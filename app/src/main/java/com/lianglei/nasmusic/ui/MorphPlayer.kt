@@ -49,11 +49,11 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -280,6 +280,9 @@ internal fun MorphPlayerHost() {
     // v1.5.71：歌曲信息面板弹出来时，封面 / 标题这两块必须让位。
     // 它们是播放页之后的兄弟节点，层级天然在页面内容（含面板与遮罩）之上，
     // 不处理就会看到"封面把面板压住""标题特别亮、不像在遮罩底下"。
+    // v1.5.72：这个值只以 lambda 形式传给下面两个节点、在 graphicsLayer 里读——
+    // 之前是当普通 Float 参数传的，等于在组合里读动画状态：面板每弹一次/收一次，
+    // 这 160ms 里整个 MorphPlayerHost 每帧重组一遍，面板的滑动就在同一段时间里被带得一顿一顿的。
     val sheetAlpha by animateFloatAsState(
         targetValue = if (PlayerPage.sheetOpen) 0f else 1f,
         animationSpec = tween(160),
@@ -511,26 +514,28 @@ internal fun MorphPlayerHost() {
         ) {
             // 2.1 播放页本身：排版与 main 完全一致，只是它的封面和标题由下面两个节点代替
             if (pageOn) {
-                // v1.5.72：告诉 PlayerPage "这棵子树已经组合 + 排完版了"，冷开的展开动画等的就是它。
-                // 第一次组合这一页（封面/歌词/控制/信息面板）要一两百毫秒，动画要是从这时候就开始算，
-                // 会整段被吃掉（用户看到的"点了歌直接到位、没有展开动画"）。
-                LaunchedEffect(Unit) {
-                    PlayerPage.pageLaidOut = false
-                    withFrameNanos { }   // 让这一帧的测量/排版/绘制先走完
-                    PlayerPage.pageLaidOut = true
-                }
                 DisposableEffect(Unit) {
-                    onDispose { PlayerPage.pageLaidOut = false }
+                    onDispose { PlayerPage.pageDrawn = false }
                 }
-                PlayerScreen(
-                    onOpenQueue = { PlayerPage.showQueue = true },
-                    backgroundRunning = blocking,
-                    onClose = { PlayerPage.close() },
-                    openProgress = { PlayerPage.progress },
-                    contentMix = { 1f },   // 文字层按进度淡入；缩放被 morphMode 关掉
-                    morphMode = true,
-                    morphControlsOn = controlsOn,
-                )
+                // v1.5.72：告诉 PlayerPage "这一页真的画出来了"，点开的展开动画等的就是它。
+                // 只报"排完版"不够——首次绘制（封面解码、歌词换行、烟雾渐变第一帧）还要一两百毫秒，
+                // 那几帧同样会把 300ms 的 tween 吃掉；这个钩子落在绘制阶段，是最晚也最准的时机。
+                Box(
+                    Modifier.fillMaxSize().drawWithContent {
+                        if (!PlayerPage.pageDrawn) PlayerPage.pageDrawn = true
+                        drawContent()
+                    }
+                ) {
+                    PlayerScreen(
+                        onOpenQueue = { PlayerPage.showQueue = true },
+                        backgroundRunning = blocking,
+                        onClose = { PlayerPage.close() },
+                        openProgress = { PlayerPage.progress },
+                        contentMix = { 1f },   // 文字层按进度淡入；缩放被 morphMode 关掉
+                        morphMode = true,
+                        morphControlsOn = controlsOn,
+                    )
+                }
             }
 
             // 2.2 唯一那张封面：播放条 40dp 小方图 → 页面里那块方图（手机=整宽，平板=左栏）
@@ -546,7 +551,7 @@ internal fun MorphPlayerHost() {
                 radiusStart = coverRadiusStart,
                 radiusEnd = targetRadiusEnd,
                 fitInside = wide,
-                sheetAlpha = sheetAlpha,
+                sheetAlpha = { sheetAlpha },
             )
 
             // 2.3 唯一那份标题 / 歌手：从"封面右边"长到页面里的标题位（手机顶部 / 平板右栏）
@@ -569,7 +574,7 @@ internal fun MorphPlayerHost() {
                 barArtistColor = onBarDim,
                 dragPx = dragPx,
                 hintOn = hintOn,
-                sheetAlpha = sheetAlpha,
+                sheetAlpha = { sheetAlpha },
             )
 
             // 2.4 播放条右侧两个按钮：只在播放条状态存在，随面板洗色淡出
@@ -637,7 +642,7 @@ private fun MorphCover(
     radiusEnd: Float,
     fitInside: Boolean,
     /** 歌曲信息面板打开时淡出（它画在面板之上，不淡出就会把面板压住） */
-    sheetAlpha: Float = 1f,
+    sheetAlpha: () -> Float = { 1f },
 ) {
     // 换歌时原地交叉溶解（不位移、不缩放），与播放条原来的处理一致
     val key = song?.let { "${it.id}|${it.coverId}|${it.albumId}" } ?: ""
@@ -707,7 +712,7 @@ private fun MorphCover(
                     // 播放页里左滑封面时，外面这张封面跟着滑走（歌词从右边进来）
                     translationX = PlayerPage.coverSlidePx
                     // 歌曲信息面板开着时整块淡出（它层级在面板之上）
-                    alpha = sheetAlpha
+                    alpha = sheetAlpha()
                 }
         ) {
             previous?.let {
@@ -756,7 +761,7 @@ private fun MorphTitle(
     dragPx: Float,
     hintOn: Boolean,
     /** 歌曲信息面板打开时淡出（它画在面板之上） */
-    sheetAlpha: Float = 1f,
+    sheetAlpha: () -> Float = { 1f },
 ) {
     val titleSp by remember {
         derivedStateOf {
@@ -824,7 +829,7 @@ private fun MorphTitle(
             }
         }
     ) {
-        Box(Modifier.fillMaxSize().graphicsLayer { alpha = sheetAlpha }.clipToBounds(), contentAlignment = Alignment.CenterStart) {
+        Box(Modifier.fillMaxSize().graphicsLayer { alpha = sheetAlpha() }.clipToBounds(), contentAlignment = Alignment.CenterStart) {
             Column(
                 Modifier
                     .fillMaxWidth()

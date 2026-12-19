@@ -2241,13 +2241,24 @@ private fun TrackInfoSheet(song: Song, ctx: android.content.Context, onDismiss: 
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
     val upThreshold = with(density) { 60.dp.toPx() }
-    val downThreshold = with(density) { 50.dp.toPx() }
+    // v1.5.72：往下拖过屏高 1/8 松手就整块收起（不再是"全屏→半屏→关"两段收）
+    val closeFraction = 0.125f
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val screenH = constraints.maxHeight.toFloat()
         val halfH = 0.45f * screenH
         val fullH = if (contentH > 1f) contentH.coerceIn(halfH, screenH) else screenH
-        // 弹出：0 → 半屏 45%，动画明显可见
+        // 弹出：0 → 半屏 45%，动画明显可见。
+        // v1.5.72：先等内容高度量出来再起步——面板里 TrackInfoContent 是组合两份（本体 + 隐藏测量副本）
+        // 加十几行文字排版，这一段全发生在弹出的第一帧；一边弹一边排的话 tween 前半段就被吃掉，
+        // 逐帧量出来的顶边位移是 9,8,94,193,97,56,131,136 px 那种忽快忽慢的抖动。
+        // 现在这段开销发生在面板还停在屏下（看不见）的时候，动画跑起来时排版已经就绪。
         LaunchedEffect(Unit) {
+            var frames = 0
+            while (contentH <= 1f && frames < 20) {
+                withFrameNanos { }
+                frames++
+            }
+            withFrameNanos { }   // 再多让一帧画完
             sheetH.snapTo(0f)
             sheetH.animateTo(halfH, tween(420, easing = FastOutSlowInEasing))
         }
@@ -2301,7 +2312,9 @@ private fun TrackInfoSheet(song: Song, ctx: android.content.Context, onDismiss: 
                     .graphicsLayer { translationY = fullH - sheetH.value }
                     .clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp))
                     .pointerInput(contentH, screenH) {
+                        var dragStart = 0f
                         detectVerticalDragGestures(
+                            onDragStart = { dragStart = sheetH.value },
                             onVerticalDrag = { _, dy ->
                                 val target = (sheetH.value - dy).coerceIn(0f, fullH)
                                 scope.launch { sheetH.snapTo(target) }
@@ -2310,20 +2323,21 @@ private fun TrackInfoSheet(song: Song, ctx: android.content.Context, onDismiss: 
                                 scope.launch {
                                     if (dismissing) return@launch
                                     val v = sheetH.value
-                                    if (expanded) {
-                                        if (v < halfH - downThreshold) {
-                                            expanded = false
-                                            sheetH.animateTo(halfH, tween(300, easing = FastOutSlowInEasing))
-                                        } else {
-                                            sheetH.animateTo(fullH, tween(300, easing = FastOutSlowInEasing))
-                                        }
-                                    } else {
-                                        if (v > halfH + upThreshold) {
+                                    val down = dragStart - v      // 手指净往下挪了多少 px
+                                    val up = v - dragStart
+                                    when {
+                                        // v1.5.72：往下拖过屏高 1/8 松手 —— 不管当前是半屏还是全屏，
+                                        // 都直接整块收起（以前是全屏先吸回半屏，还要再拖一次才关）
+                                        down >= screenH * closeFraction -> dismiss()
+                                        up >= upThreshold -> {
                                             expanded = true
                                             sheetH.animateTo(fullH, tween(300, easing = FastOutSlowInEasing))
-                                        } else {
-                                            sheetH.animateTo(halfH, tween(300, easing = FastOutSlowInEasing))
                                         }
+                                        // 没拖够：回到当前这一档
+                                        else -> sheetH.animateTo(
+                                            if (expanded) fullH else halfH,
+                                            tween(300, easing = FastOutSlowInEasing)
+                                        )
                                     }
                                 }
                             },

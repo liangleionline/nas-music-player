@@ -94,10 +94,13 @@ internal object PlayerPage {
     var showQueue by mutableStateOf(false)
 
     /**
-     * v1.5.72：播放页子树是否已经组合并排完版（由 [com.lianglei.nasmusic.ui.MorphPlayerHost] 回报）。
-     * 冷开时要等它翻起来再起步，否则首次组合的那一两百毫秒会把展开动画整段吃掉。
+     * v1.5.72：播放页子树是否已经画过至少一帧（由 [com.lianglei.nasmusic.ui.MorphPlayerHost] 在绘制阶段回报）。
+     *
+     * 只在"排完版"上做同步是不够的：量到的是组合+排版之后、**首次绘制**还有一两百毫秒
+     * （封面解码、歌词换行、烟雾那几层渐变第一帧都要铺），这部分同样落在 tween 里，
+     * 300ms 的动画一样被啃掉大半。所以这里认的是"这一页真的画出来了"。
      */
-    internal var pageLaidOut by mutableStateOf(false)
+    internal var pageDrawn by mutableStateOf(false)
 
     /** 当前浮层高度（px）：拖动换算进度用，由浮层自己量出来 */
     internal var heightPx = 0f
@@ -219,32 +222,37 @@ internal object PlayerPage {
     }
 
     /**
-     * 点按播放条弹出：纯平移 + 软着陆曲线。
+     * 点按弹出：纯平移 + 软着陆曲线。
      * 录屏里点按弹出的封面纹理宽度全程不变（不缩放）、亮度不变（不淡入），所以这里 scaleMix 归零。
+     *
+     * v1.5.72：起手一律先等主线程空下来（见 [openAfterSettle]）——
+     * 从播放条点开时页面早就组合好了，代价只有两三帧（≈30ms，看不出来），
+     * 但从列表点歌时这一下是冷开，组合 + 首次绘制全在 tween 前面那一两百毫秒里，不隔离就看不到动画。
      */
     fun openFromTap(showQueuePage: Boolean = false) {
         showQueue = showQueuePage
-        val spec = tween<Float>(TAP_OPEN_MS, easing = TAP_OPEN_EASING)
-        if (visible && pageLaidOut) {
-            scaleMix = 0f
-            // v1.5.70：点按展开走 0.3s 的减速曲线，封面从小图标长到页面那块的过程看得清
-            animateTo(1f, spec)
-            return
-        }
-        // 冷开（从列表点歌、从搜索/详情直接开播）：页面还没组合过，
-        // 先让它整棵子树组合出来、排完版，再起步。
-        visible = true
         scaleMix = 0f
-        openAfterLayout(spec)
+        // 冷开（这一页还没画过）多给 90ms：万一设备慢到连"等主线程空下来"都救不回来，
+        // 至少还留得下一段看得见的位移，而不是一帧到位。
+        val cold = !pageDrawn
+        val spec = tween<Float>(if (cold) TAP_OPEN_MS + 90 else TAP_OPEN_MS, easing = TAP_OPEN_EASING)
+        visible = true
+        openAfterSettle(spec)
     }
 
     /**
-     * v1.5.72：冷开时不能直接 animateTo —— 第一次组合播放页（封面 + 歌词 + 控制 + 信息面板）要
-     * 一两百毫秒，这几帧全落在 tween 的 300ms 里，动画等于整段被吃掉，用户看到的就是
-     * "点了歌，播放页啪一下直接到位，没有展开动画"（2026-12-19 实拍录屏 f20~f25：先静 5 帧再整屏切）。
-     * 这里等 [pageLaidOut] 翻起来（最多等 24 帧兜底）再多等一帧绘制，然后从 0 起步。
+     * v1.5.72：等这棵子树画出来、而且主线程确实空下来了，再从 0 起步播展开动画。
+     *
+     * 为什么要等两步：
+     *  ① 冷开（从列表点歌、从搜索/详情直接开播）时，播放页**第一次**组合 + 排版 + 首次绘制
+     *     要一两百毫秒，这几帧全落在 tween 里，动画等于整段被吃掉 —— 用户看到的就是
+     *     "点了歌，播放页啪一下直接到位，没有展开动画"（实拍录屏 f20~f25：先静止 5 帧再整屏切）；
+     *  ② 光是"排完版"还不够：切歌那一下歌词解析、封面解码、歌曲详情读取会连着压几个长帧，
+     *     所以再看连续 3 帧的帧间隔，只要有一帧超过 45ms 就重新数。帧间隔用 [withFrameNanos]
+     *     的时间戳量，和屏幕实际出帧一致。
+     * 两步都有帧数上限兜底，最坏情况（设备一直卡）也不会超过约 0.5 秒。
      */
-    private fun openAfterLayout(spec: AnimationSpec<Float>) {
+    private fun openAfterSettle(spec: AnimationSpec<Float>) {
         val sc = scope
         if (sc == null) {
             applyProgress(1f)
@@ -254,12 +262,23 @@ internal object PlayerPage {
         idleJob?.cancel()
         idleJob = null
         job = sc.launch {
-            var waited = 0
-            while (!pageLaidOut && waited < 24) {
+            // ① 等这一页真的画出来
+            var frames = 0
+            while (!pageDrawn && frames < 30) {
                 withFrameNanos { }
-                waited++
+                frames++
             }
-            withFrameNanos { }
+            // ② 再等 3 个"没被卡住"的连续帧
+            var last = withFrameNanos { it }
+            var quiet = 0
+            frames = 0
+            while (quiet < 3 && frames < 20) {
+                val now = withFrameNanos { it }
+                val dtMs = (now - last) / 1_000_000f
+                last = now
+                quiet = if (dtMs < 45f) quiet + 1 else 0
+                frames++
+            }
             if (progress != 0f) applyProgress(0f)
             animate(progress, 1f, 0f, animationSpec = spec) { v, _ -> applyProgress(v) }
             if (progress != 1f) applyProgress(1f)
