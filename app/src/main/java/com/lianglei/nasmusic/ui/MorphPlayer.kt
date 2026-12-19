@@ -4,6 +4,7 @@ import android.app.Activity
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.LinearOutSlowInEasing
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.animateFloatAsState
@@ -25,6 +26,8 @@ import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.shape.CornerSize
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -68,6 +71,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowInsetsControllerCompat
@@ -766,6 +770,13 @@ private fun MorphTitle(
     val weight = if (mixStep >= 4) FontWeight.Medium else FontWeight.SemiBold
     val gapDp = (4f * mix).roundToInt()
 
+    // 走马灯只在"播放页完全展开、静止"时跑：播放条那条窄带里不滚，拖动的过程中也不滚
+    val pageOpen by remember {
+        derivedStateOf { PlayerPage.progress >= 0.999f }
+    }
+    // 换歌（或播放页重新展开）时从头再滚一遍
+    val marqueeKey = song?.id ?: -1L
+
     Box(
         Modifier.layout { measurable, c ->
             val e = PlayerPage.contentScaleOf(PlayerPage.progress.coerceIn(0f, 1f))
@@ -810,21 +821,21 @@ private fun MorphTitle(
                         translationX = if (PlayerPage.progress > 0.02f) 0f else dragPx
                     }
             ) {
-                Text(
-                    song?.title ?: stringResource(R.string.not_playing),
+                MarqueeOnceText(
+                    text = song?.title ?: stringResource(R.string.not_playing),
                     color = titleColor,
-                    fontWeight = weight,
                     fontSize = titleSp.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    fontWeight = weight,
+                    active = pageOpen,
+                    restartKey = marqueeKey,
                 )
                 if (gapDp > 0) Spacer(Modifier.height(gapDp.dp))
-                Text(
-                    song?.artist ?: "—",
+                MarqueeOnceText(
+                    text = song?.artist ?: "—",
                     color = artistColor,
                     fontSize = artistSp.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    active = pageOpen,
+                    restartKey = marqueeKey,
                 )
             }
             // 方向提示：和手指同向移动，但走得更快，拖到切歌阈值时正好停在文本区中间
@@ -850,6 +861,100 @@ private fun MorphTitle(
                     translationX = SWIPE_HINT_LEAD * d - hintW * SWIPE_HINT_START
                     alpha = if (hintOn && d > 0f && PlayerPage.progress < 0.02f)
                         (abs(d) / (hintW * 0.12f)).coerceIn(0f, 1f) else 0f
+                }
+            )
+        }
+    }
+}
+
+/** 走马灯的句间距 */
+private val MarqueeGap = 48.dp
+/** 走马灯速度（按参考录屏反解，约 48dp/s：一句长标题滚完十几秒，不晃眼） */
+private val MarqueeSpeedPerSec = 48.dp
+
+/**
+ * 单行文本"滚一遍就停"的走马灯（v1.5.72）。
+ *
+ * 参考录屏（Salt Player）里的行为：标题超出可视宽度时从原位向左平移，滚过"一整句 + 一点间距"后停下，
+ * 停在初始位置不再动；没超宽就还是普通单行（超宽时省略号，和以前一样）。
+ * 这里摆两块同内容的文本，位移量正好等于"一整句 + 间距"——滚完那一刻第二块正好落在第一块的起点上，
+ * 画面与初始态完全一致，所以收尾把位移归零看不出跳变。
+ *
+ * 宽度全部来自**真实排版结果**，不另建测量样式：静置那行用省略号排版，`hasVisualOverflow` 就是
+ * "超没超宽"；开滚之后第一块按无约束排版，`onTextLayout` 报回来的就是整句的精确宽度。
+ * 字体族 / 字距 / 行高都和真正画出来的那行一致，落点才刚好压在"第二块的正起点"上。
+ */
+@Composable
+private fun MarqueeOnceText(
+    text: String,
+    color: Color,
+    fontSize: TextUnit,
+    fontWeight: FontWeight? = null,
+    /** 只有播放页完全展开、静止时才滚（播放条那条窄带里不滚） */
+    active: Boolean,
+    /** 变化时从头再滚一遍（换歌 / 重新展开播放页） */
+    restartKey: Any?,
+) {
+    val density = LocalDensity.current
+    var fullWidth by remember(text) { mutableFloatStateOf(0f) }
+    var overflow by remember(text) { mutableStateOf(false) }
+    val scrolling = active && overflow
+    val offset = remember { Animatable(0f) }
+    val gapPx = with(density) { MarqueeGap.toPx() }
+
+    LaunchedEffect(restartKey, scrolling, fullWidth) {
+        if (!scrolling || fullWidth <= 0f) {
+            offset.snapTo(0f)
+            return@LaunchedEffect
+        }
+        offset.snapTo(0f)
+        val distance = fullWidth + gapPx
+        val speedPx = with(density) { MarqueeSpeedPerSec.toPx() }.coerceAtLeast(1f)
+        val durationMs = ((distance / speedPx) * 1000f).toInt().coerceAtLeast(800)
+        offset.animateTo(-distance, tween(durationMs, easing = LinearEasing))
+        // 位移量 = 一整句 + 间距，与 0 位置画面完全等价，归零不会看到跳
+        offset.snapTo(0f)
+    }
+
+    Box(Modifier.fillMaxWidth().clipToBounds()) {
+        if (scrolling) {
+            Row(
+                Modifier
+                    .wrapContentWidth(Alignment.Start, unbounded = true)
+                    .graphicsLayer { translationX = offset.value }
+            ) {
+                Text(
+                    text,
+                    color = color,
+                    fontSize = fontSize,
+                    fontWeight = fontWeight,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Visible,
+                    onTextLayout = { fullWidth = it.size.width.toFloat() }
+                )
+                Spacer(Modifier.width(MarqueeGap))
+                Text(
+                    text,
+                    color = color,
+                    fontSize = fontSize,
+                    fontWeight = fontWeight,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Visible
+                )
+            }
+        } else {
+            Text(
+                text,
+                color = color,
+                fontSize = fontSize,
+                fontWeight = fontWeight,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                onTextLayout = { r ->
+                    overflow = r.hasVisualOverflow
+                    if (!r.hasVisualOverflow) fullWidth = r.size.width.toFloat()
                 }
             )
         }

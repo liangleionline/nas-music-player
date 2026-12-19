@@ -156,6 +156,9 @@ internal object PlayerPage {
     @Volatile
     internal var gestureActive = false
 
+    /** 本次拖动开始时的展开进度：松手时按"净位移"判定开合，而不是看当前进度到没到一半（v1.5.72） */
+    private var dragStartProgress = 0f
+
     /**
      * 回填底部控件高度。
      *
@@ -191,6 +194,8 @@ internal object PlayerPage {
     private val TAP_OPEN_EASING = CubicBezierEasing(0.22f, 0.68f, 0.24f, 1f)
     /** v1.5.70：往上拖过屏高 1/8 松手就展开（progress 与拖动距离 1:1，屏高 = 1） */
     private const val OPEN_DRAG_FRACTION = 0.125f
+    /** v1.5.72：从展开态往下拖过屏高 1/8 松手就收回（和展开对称） */
+    private const val CLOSE_DRAG_FRACTION = 0.125f
     /** 录屏反解的软着陆曲线：controlX1=0.14 Y1=1.0 X2=0.30 Y2=1.0 */
     private val OPEN_EASING = CubicBezierEasing(0.14f, 1f, 0.30f, 1f)
 
@@ -236,6 +241,7 @@ internal object PlayerPage {
         idleJob?.cancel()
         idleJob = null
         if (h > 0f) heightPx = h
+        dragStartProgress = progress
         gestureActive = true
         visible = true
         scaleMix = 1f
@@ -254,14 +260,22 @@ internal object PlayerPage {
         if (blocking != b) blocking = b
     }
 
-    /** 松手：按速度 / 拖过的距离决定开还是收 */
+    /** 松手：按速度 / 净拖过的距离决定开还是收 */
     fun dragEnd(velocityY: Float) {
         gestureActive = false
+        val h = heightPx.coerceAtLeast(1f)
+        // 净位移（px，正数 = 手指往下拖了多远）：进度与拖动距离 1:1，乘回屏高就是像素
+        val dragDown = (dragStartProgress - progress) * h
         // v1.5.70：展开阈值从"过一半"降到"拖过屏高 1/8"——往上拉一点点再松手就直接开完，
         // 不用非得拖到屏幕中间，手感不再老是回弹（progress 与拖动距离是 1:1，屏高=1）。
+        // v1.5.72：往回（收起方向）对称处理——从展开态往下拖过屏高 1/8，松手就直接收回。
+        // 之前只认"当前进度过没过一半"，所以往下拖一小段松手会弹回展开态。
+        // 从播放条起手的拖动仍按"往上拖过 1/8"判开，两侧都不看当前进度落在哪儿。
         val open = when {
             velocityY <= -1100f -> true
             velocityY >= 1100f -> false
+            dragStartProgress >= 0.999f && dragDown >= h * CLOSE_DRAG_FRACTION -> false
+            dragStartProgress <= 0.001f && -dragDown >= h * OPEN_DRAG_FRACTION -> true
             progress >= 0.5f -> true
             else -> progress >= OPEN_DRAG_FRACTION
         }
