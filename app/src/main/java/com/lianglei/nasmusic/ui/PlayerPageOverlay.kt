@@ -21,6 +21,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.animation.core.Animatable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
@@ -91,6 +92,12 @@ internal object PlayerPage {
 
     /** 队列页展开状态 */
     var showQueue by mutableStateOf(false)
+
+    /**
+     * v1.5.72：播放页子树是否已经组合并排完版（由 [com.lianglei.nasmusic.ui.MorphPlayerHost] 回报）。
+     * 冷开时要等它翻起来再起步，否则首次组合的那一两百毫秒会把展开动画整段吃掉。
+     */
+    internal var pageLaidOut by mutableStateOf(false)
 
     /** 当前浮层高度（px）：拖动换算进度用，由浮层自己量出来 */
     internal var heightPx = 0f
@@ -217,10 +224,46 @@ internal object PlayerPage {
      */
     fun openFromTap(showQueuePage: Boolean = false) {
         showQueue = showQueuePage
+        val spec = tween<Float>(TAP_OPEN_MS, easing = TAP_OPEN_EASING)
+        if (visible && pageLaidOut) {
+            scaleMix = 0f
+            // v1.5.70：点按展开走 0.3s 的减速曲线，封面从小图标长到页面那块的过程看得清
+            animateTo(1f, spec)
+            return
+        }
+        // 冷开（从列表点歌、从搜索/详情直接开播）：页面还没组合过，
+        // 先让它整棵子树组合出来、排完版，再起步。
         visible = true
         scaleMix = 0f
-        // v1.5.70：点按展开走 0.3s 的减速曲线，封面从小图标长到页面那块的过程看得清
-        animateTo(1f, tween(TAP_OPEN_MS, easing = TAP_OPEN_EASING))
+        openAfterLayout(spec)
+    }
+
+    /**
+     * v1.5.72：冷开时不能直接 animateTo —— 第一次组合播放页（封面 + 歌词 + 控制 + 信息面板）要
+     * 一两百毫秒，这几帧全落在 tween 的 300ms 里，动画等于整段被吃掉，用户看到的就是
+     * "点了歌，播放页啪一下直接到位，没有展开动画"（2026-12-19 实拍录屏 f20~f25：先静 5 帧再整屏切）。
+     * 这里等 [pageLaidOut] 翻起来（最多等 24 帧兜底）再多等一帧绘制，然后从 0 起步。
+     */
+    private fun openAfterLayout(spec: AnimationSpec<Float>) {
+        val sc = scope
+        if (sc == null) {
+            applyProgress(1f)
+            return
+        }
+        job?.cancel()
+        idleJob?.cancel()
+        idleJob = null
+        job = sc.launch {
+            var waited = 0
+            while (!pageLaidOut && waited < 24) {
+                withFrameNanos { }
+                waited++
+            }
+            withFrameNanos { }
+            if (progress != 0f) applyProgress(0f)
+            animate(progress, 1f, 0f, animationSpec = spec) { v, _ -> applyProgress(v) }
+            if (progress != 1f) applyProgress(1f)
+        }
     }
 
     /** 收起：缩回底部播放条（v1.5.72：走 CLOSE_SPEC 弹簧，和展开同一套软着陆观感） */

@@ -2251,15 +2251,18 @@ private fun TrackInfoSheet(song: Song, ctx: android.content.Context, onDismiss: 
             sheetH.snapTo(0f)
             sheetH.animateTo(halfH, tween(420, easing = FastOutSlowInEasing))
         }
-        // 收起动画到 0 后移除
-        LaunchedEffect(sheetH.value) {
-            if (dismissing && sheetH.value <= 1f) onDismiss()
-        }
+        // 收起动画到 0 后移除。v1.5.72：不再用 LaunchedEffect(sheetH.value) 盯着动画值——
+        // 那等于在组合里读动画状态，收放全程每帧重组一次整块面板（BoxWithConstraints + 十几行文字），
+        // 也是"更多面板弹起/收起掉帧"的一个来源。现在滑到 0 之后自己回调。
         fun dismiss() {
             if (!dismissing) {
                 dismissing = true
+                // v1.5.72：收起一开始就把 sheetOpen 交回去，让封面/标题在面板往下滑的这段时间里
+                // 就开始淡回来；否则要等面板滑完才淡入，中间那几十毫秒封面是空的（录屏 f176~f180）
+                PlayerPage.sheetOpen = false
                 scope.launch {
                     sheetH.animateTo(0f, tween(260, easing = FastOutSlowInEasing))
+                    onDismiss()
                 }
             }
         }
@@ -2286,11 +2289,16 @@ private fun TrackInfoSheet(song: Song, ctx: android.content.Context, onDismiss: 
                     .background(Color.Black)
                     .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { dismiss() }
             )
-            // 面板：高度跟手拉伸（半屏 45% 屏高 ~ 内容自然高度），顶边跟手、底边固定
+            // 面板：顶边跟手、底边固定
+            // v1.5.72：高度**固定**成最终高度，弹起 / 跟手 / 收起只改合成位移（translationY）。
+            // 之前是逐帧改 height()，等于每帧把整块面板（十几行文字）重新测量排版一遍，
+            // 录屏逐帧量出来是 9,8,94,193,97,56,131,136 px 的抖动——"更多"面板弹起看着掉帧。
+            // 现在排版只做一次，动画全程只有图层位移，和展开播放页那套合成动画是一个量级的开销。
             Surface(
                 Modifier.align(Alignment.BottomCenter)
                     .fillMaxWidth()
-                    .height(with(density) { sheetH.value.toDp() })
+                    .height(with(density) { fullH.toDp() })
+                    .graphicsLayer { translationY = fullH - sheetH.value }
                     .clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp))
                     .pointerInput(contentH, screenH) {
                         detectVerticalDragGestures(

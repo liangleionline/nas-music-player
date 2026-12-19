@@ -49,6 +49,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
@@ -510,6 +511,17 @@ internal fun MorphPlayerHost() {
         ) {
             // 2.1 播放页本身：排版与 main 完全一致，只是它的封面和标题由下面两个节点代替
             if (pageOn) {
+                // v1.5.72：告诉 PlayerPage "这棵子树已经组合 + 排完版了"，冷开的展开动画等的就是它。
+                // 第一次组合这一页（封面/歌词/控制/信息面板）要一两百毫秒，动画要是从这时候就开始算，
+                // 会整段被吃掉（用户看到的"点了歌直接到位、没有展开动画"）。
+                LaunchedEffect(Unit) {
+                    PlayerPage.pageLaidOut = false
+                    withFrameNanos { }   // 让这一帧的测量/排版/绘制先走完
+                    PlayerPage.pageLaidOut = true
+                }
+                DisposableEffect(Unit) {
+                    onDispose { PlayerPage.pageLaidOut = false }
+                }
                 PlayerScreen(
                     onOpenQueue = { PlayerPage.showQueue = true },
                     backgroundRunning = blocking,
