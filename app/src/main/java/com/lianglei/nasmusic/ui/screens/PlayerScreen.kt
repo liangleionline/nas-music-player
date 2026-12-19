@@ -423,8 +423,7 @@ fun PlayerScreen(
     var sleepH by remember { mutableStateOf(0) }
     var sleepM by remember { mutableStateOf(0) }
     var remainingSec by remember { mutableStateOf(0) }
-    // "更多" → 歌曲信息底部弹窗（先弹一半，上划全屏）
-    var showTrackInfo by remember { mutableStateOf(false) }
+    // "更多" → 歌曲信息底部弹窗。v1.5.72 改成全局状态，由 MorphPlayerHost 在封面之后画（盖住封面）
 
     // 定时关闭倒计时：每秒刷新；到点停止播放并退出应用
     LaunchedEffect(sleepUntil) {
@@ -869,7 +868,7 @@ fun PlayerScreen(
                 },
                 onEqualizer = { openSystemEqualizer() },
                 onOpenQueue = onOpenQueue,
-                onMore = { showTrackInfo = true },
+                onMore = { PlayerPage.sheetOpen = true },
                 onClose = {
                     onClose?.invoke()
                         ?: (ctx.findActivity() as? androidx.activity.ComponentActivity)
@@ -1129,7 +1128,7 @@ fun PlayerScreen(
                 },
                 onEqualizer = { openSystemEqualizer() },
                 onOpenQueue = onOpenQueue,
-                onMore = { showTrackInfo = true },
+                onMore = { PlayerPage.sheetOpen = true },
             )
             }
             }
@@ -1210,13 +1209,8 @@ fun PlayerScreen(
         )
     }
     // 歌曲信息底部弹窗（更多按钮）
-    // v1.5.71：面板开着时让 morph 的封面 / 标题让位——那两块是播放页之后的兄弟节点，
-    // 层级在面板与遮罩之上，不处理就是"封面盖住面板、标题没被压暗"
-    LaunchedEffect(showTrackInfo) { PlayerPage.sheetOpen = showTrackInfo }
-    DisposableEffect(Unit) { onDispose { PlayerPage.sheetOpen = false } }
-    if (showTrackInfo && song != null) {
-        TrackInfoSheet(song, ctx, onDismiss = { showTrackInfo = false })
-    }
+    // v1.5.72：改由 MorphPlayerHost 在封面/标题之后组合（PlayerPage.sheetOpen 驱动），
+    // 层级压在封面之上——面板往上弹是把封面盖住，而不是让封面淡出。
 }
 
 /**
@@ -2267,7 +2261,7 @@ private suspend fun animateSheetTo(
 // 往下拖过屏高 1/8 松手直接整块收起（一段收回），没拖够就回到内容高度；
 // 返回键/遮罩点击一次平滑收起（动画到 0 后移除）。
 @Composable
-private fun TrackInfoSheet(song: Song, ctx: android.content.Context, onDismiss: () -> Unit) {
+internal fun TrackInfoSheet(song: Song, ctx: android.content.Context, onDismiss: () -> Unit) {
     var info by remember { mutableStateOf<com.lianglei.nasmusic.data.TrackInfo?>(null) }
     LaunchedEffect(song.id) {
         info = com.lianglei.nasmusic.data.trackInfoOf(song, ctx)
@@ -2306,9 +2300,9 @@ private fun TrackInfoSheet(song: Song, ctx: android.content.Context, onDismiss: 
         fun dismiss() {
             if (!dismissing) {
                 dismissing = true
-                // v1.5.72：收起一开始就把 sheetOpen 交回去，让封面/标题在面板往下滑的这段时间里
-                // 就开始淡回来；否则要等面板滑完才淡入，中间那几十毫秒封面是空的（录屏 f176~f180）
-                PlayerPage.sheetOpen = false
+                // v1.5.72：面板改由 MorphPlayerHost 在封面之后画（盖住封面），
+                // 所以不能在这儿先把 sheetOpen 置 false —— 那等于把正在下滑的面板当场拆掉。
+                // 收起结束再通过 onDismiss() 交回状态；封面全程不淡出，不存在"回落空窗"。
                 val start = sheetH.value
                 scope.launch {
                     // 一段式全高起步时行程更长，时长按行程放大，保持同样的观感速度

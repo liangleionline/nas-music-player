@@ -152,9 +152,9 @@ internal object PlayerPage {
     /**
      * 播放页里的浮层（歌曲信息面板）是否正在显示。
      *
-     * morph 的封面与标题是播放页**之后**画的兄弟节点，层级天然在页面内容之上：
-     * 面板弹出来时，遮罩只能压暗页面内容，压不暗这两块，于是看上去"封面把面板盖住了"、
-     * "标题特别亮、不像在遮罩下面"。所以面板一开就让这两块让位（淡出）。
+     * v1.5.72：它现在决定面板**在哪儿被组合**——由 MorphPlayerHost 在封面 / 标题之后画，
+     * 层级压在它们上面，面板往上弹是把封面盖住（没盖到的那一截照旧看得见），
+     * 不再靠把封面、标题淡出到透明来让位（那样观感就是"一开更多，封面凭空消失"）。
      */
     internal var sheetOpen by mutableStateOf(false)
 
@@ -307,6 +307,8 @@ internal object PlayerPage {
     /** 收起：缩回底部播放条（v1.5.72：走 CLOSE_SPEC 弹簧，和展开同一套软着陆观感） */
     fun close() {
         showQueue = false
+        // 面板跟着页面一起退场：它现在是画在封面之后的兄弟层，不收掉就会留在缩小的容器里
+        sheetOpen = false
         animateTo(0f, CLOSE_SPEC)
     }
 

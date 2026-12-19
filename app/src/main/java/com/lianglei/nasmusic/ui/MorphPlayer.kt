@@ -7,7 +7,6 @@ import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.LinearOutSlowInEasing
 import androidx.compose.animation.core.animate
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -84,6 +83,7 @@ import com.lianglei.nasmusic.data.Song
 import com.lianglei.nasmusic.player.PlayMode
 import com.lianglei.nasmusic.player.PlayerManager
 import com.lianglei.nasmusic.ui.screens.PlayerScreen
+import com.lianglei.nasmusic.ui.screens.TrackInfoSheet
 import com.lianglei.nasmusic.ui.screens.QueueScreen
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -277,17 +277,11 @@ internal fun MorphPlayerHost() {
     val barButtonsOn by remember { derivedStateOf { PlayerPage.progress < 0.34f } }
     val blocking = PlayerPage.blocking
 
-    // v1.5.71：歌曲信息面板弹出来时，封面 / 标题这两块必须让位。
-    // 它们是播放页之后的兄弟节点，层级天然在页面内容（含面板与遮罩）之上，
-    // 不处理就会看到"封面把面板压住""标题特别亮、不像在遮罩底下"。
-    // v1.5.72：这个值只以 lambda 形式传给下面两个节点、在 graphicsLayer 里读——
-    // 之前是当普通 Float 参数传的，等于在组合里读动画状态：面板每弹一次/收一次，
-    // 这 160ms 里整个 MorphPlayerHost 每帧重组一遍，面板的滑动就在同一段时间里被带得一顿一顿的。
-    val sheetAlpha by animateFloatAsState(
-        targetValue = if (PlayerPage.sheetOpen) 0f else 1f,
-        animationSpec = tween(160),
-        label = "morphSheetHide"
-    )
+    // v1.5.72：歌曲信息面板不再让封面/标题淡出。
+    // 以前（v1.5.71）封面和标题是播放页之后的兄弟节点，层级压在页面内容（含面板）之上，
+    // 所以只能在面板弹出时把它们淡掉——观感就是"一开更多，封面凭空消失"。
+    // 现在面板改到这两个节点**之后**组合（见文件末尾的 TrackInfoSheet），
+    // 层级自然压在封面之上：面板从下往上把它盖住，没盖到的那一截还看得见。封面不再淡出。
 
     val ctx = LocalContext.current
     val activity = ctx as? Activity
@@ -551,7 +545,6 @@ internal fun MorphPlayerHost() {
                 radiusStart = coverRadiusStart,
                 radiusEnd = targetRadiusEnd,
                 fitInside = wide,
-                sheetAlpha = { sheetAlpha },
             )
 
             // 2.3 唯一那份标题 / 歌手：从"封面右边"长到页面里的标题位（手机顶部 / 平板右栏）
@@ -574,8 +567,20 @@ internal fun MorphPlayerHost() {
                 barArtistColor = onBarDim,
                 dragPx = dragPx,
                 hintOn = hintOn,
-                sheetAlpha = { sheetAlpha },
             )
+
+            // 2.35 歌曲信息（更多）面板：v1.5.72 挪到封面/标题**之后**组合，层级压在它们上面。
+            // 这样面板往上弹的时候是把封面盖住（没盖到的那一截照旧看得见），
+            // 而不是像以前那样让封面淡出——观感上"一开更多封面就凭空消失"。
+            // 也顺带干掉了那 160ms 的 sheetAlpha：它以前在组合里读动画状态，
+            // 面板每弹/收一次整个外壳就跟着重组 160ms。
+            if (PlayerPage.sheetOpen && pageOn && song != null) {
+                TrackInfoSheet(
+                    song = song,
+                    ctx = ctx,
+                    onDismiss = { PlayerPage.sheetOpen = false },
+                )
+            }
 
             // 2.4 播放条右侧两个按钮：只在播放条状态存在，随面板洗色淡出
             if (barButtonsOn) {
@@ -641,8 +646,6 @@ private fun MorphCover(
     radiusStart: Float,
     radiusEnd: Float,
     fitInside: Boolean,
-    /** 歌曲信息面板打开时淡出（它画在面板之上，不淡出就会把面板压住） */
-    sheetAlpha: () -> Float = { 1f },
 ) {
     // 换歌时原地交叉溶解（不位移、不缩放），与播放条原来的处理一致
     val key = song?.let { "${it.id}|${it.coverId}|${it.albumId}" } ?: ""
@@ -711,8 +714,6 @@ private fun MorphCover(
                     clip = true
                     // 播放页里左滑封面时，外面这张封面跟着滑走（歌词从右边进来）
                     translationX = PlayerPage.coverSlidePx
-                    // 歌曲信息面板开着时整块淡出（它层级在面板之上）
-                    alpha = sheetAlpha()
                 }
         ) {
             previous?.let {
@@ -761,7 +762,6 @@ private fun MorphTitle(
     dragPx: Float,
     hintOn: Boolean,
     /** 歌曲信息面板打开时淡出（它画在面板之上） */
-    sheetAlpha: () -> Float = { 1f },
 ) {
     val titleSp by remember {
         derivedStateOf {
@@ -829,7 +829,7 @@ private fun MorphTitle(
             }
         }
     ) {
-        Box(Modifier.fillMaxSize().graphicsLayer { alpha = sheetAlpha() }.clipToBounds(), contentAlignment = Alignment.CenterStart) {
+        Box(Modifier.fillMaxSize().clipToBounds(), contentAlignment = Alignment.CenterStart) {
             Column(
                 Modifier
                     .fillMaxWidth()
