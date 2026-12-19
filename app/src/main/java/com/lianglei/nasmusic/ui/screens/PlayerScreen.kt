@@ -1960,7 +1960,10 @@ private suspend fun paletteOfCover(
                 .build()
         )
         val bmp = (result.drawable as? BitmapDrawable)?.bitmap
-        if (bmp == null) emptyList() else dominantColors(bmp, 5)
+        // v1.5.72：提色是逐像素循环（96×96 约 9000 次 getPixel + 聚类），之前在 UI 线程上跑，
+        // 切歌那一刻正好压在播放页展开动画上（冷启动首次还要现编译这段代码，更慢）。
+        // 挪到 Default 线程，界面线程只剩一次协程切换。
+        if (bmp == null) emptyList() else withContext(Dispatchers.Default) { dominantColors(bmp, 5) }
     } catch (e: Exception) {
         emptyList()
     }
@@ -2222,36 +2225,70 @@ private fun lightenIfDark(c: Color, minLum: Float): Color {
 }
 
 // ── 歌曲信息底部弹窗（v1.4.65 交互定稿）──
+// v1.5.72：面板弹出时长按行程放大 —— 一段式直接弹到内容高度，行程从 45% 屏高变成内容高度，
+// 用固定 420ms 会更快；这里保持和原来两段合计同样的速度感。
+private fun sheetEntranceMs(target: Float, halfH: Float): Float =
+    (420f * (target / halfH).coerceAtLeast(1f)).coerceIn(420f, 780f)
+
+/**
+ * v1.5.72：按"单帧最多认 40ms"推进的面板动画（和 PlayerPageOverlay 里的展开动画同一套思路）。
+ *
+ * 系统的 animateTo 按 withFrameNanos 的真实时间戳推进：主线程被卡住 200~300ms 时，
+ * 恢复的那一帧会把整段行程一次跳完 —— 录屏量到的 -194,-14,-44,-54 px 就是这种抖动。
+ * 这里把单帧步进封顶 40ms：卡住的那一帧只当 40ms 用，动画略拉长，但每一段位移都出得来。
+ */
+private suspend fun animateSheetTo(
+    anim: Animatable<Float, AnimationVector1D>,
+    to: Float,
+    durationMs: Float,
+) {
+    val from = anim.value
+    if (kotlin.math.abs(to - from) < 0.5f) {
+        anim.snapTo(to)
+        return
+    }
+    val total = durationMs.coerceAtLeast(1f)
+    var t = 0f
+    var last = withFrameNanos { it }
+    while (t < total) {
+        val now = withFrameNanos { it }
+        val dt = ((now - last) / 1_000_000f).coerceIn(0f, 40f)
+        last = now
+        t = (t + dt).coerceAtMost(total)
+        anim.snapTo(from + (to - from) * FastOutSlowInEasing.transform(t / total))
+    }
+    anim.snapTo(to)
+}
+
 // 不再使用 material3 ModalBottomSheet（其窗口层返回键处理不可外部定制，已弃用）。
 // 自实现面板：直接在页面组合内绘制（无独立窗口），返回键必然到达 Activity 的
 // OnBackPressedDispatcher，一次返回即收起。
-// 交互：半屏 45% 屏高弹出（420ms 减速动画）→ 手指上滑面板高度跟手拉伸（顶边跟手、底边固定），
-// 展开上限 = 内容自然高度（"文字到哪弹到哪"，不占满全屏）；松手吸附阈值缩短（上滑约 60dp 即展开、
-// 下滑约 50dp 收回半屏）；返回键/遮罩点击一次平滑收起（动画到 0 后移除）。
+// 交互：一段式弹出到内容自然高度（"文字到哪弹到哪"）→ 手指上下拖动面板高度跟手（顶边跟手、底边固定）；
+// 往下拖过屏高 1/8 松手直接整块收起（一段收回），没拖够就回到内容高度；
+// 返回键/遮罩点击一次平滑收起（动画到 0 后移除）。
 @Composable
 private fun TrackInfoSheet(song: Song, ctx: android.content.Context, onDismiss: () -> Unit) {
     var info by remember { mutableStateOf<com.lianglei.nasmusic.data.TrackInfo?>(null) }
     LaunchedEffect(song.id) {
         info = com.lianglei.nasmusic.data.trackInfoOf(song, ctx)
     }
-    var expanded by remember { mutableStateOf(false) }
     var dismissing by remember { mutableStateOf(false) }
     var contentH by remember { mutableFloatStateOf(0f) } // 内容自然高度 px（隐藏测量副本回报）
     val sheetH = remember { Animatable(0f) }
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
-    val upThreshold = with(density) { 60.dp.toPx() }
     // v1.5.72：往下拖过屏高 1/8 松手就整块收起（不再是"全屏→半屏→关"两段收）
     val closeFraction = 0.125f
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val screenH = constraints.maxHeight.toFloat()
         val halfH = 0.45f * screenH
         val fullH = if (contentH > 1f) contentH.coerceIn(halfH, screenH) else screenH
-        // 弹出：0 → 半屏 45%，动画明显可见。
-        // v1.5.72：先等内容高度量出来再起步——面板里 TrackInfoContent 是组合两份（本体 + 隐藏测量副本）
-        // 加十几行文字排版，这一段全发生在弹出的第一帧；一边弹一边排的话 tween 前半段就被吃掉，
-        // 逐帧量出来的顶边位移是 9,8,94,193,97,56,131,136 px 那种忽快忽慢的抖动。
-        // 现在这段开销发生在面板还停在屏下（看不见）的时候，动画跑起来时排版已经就绪。
+        // 一段式弹出 0 → 内容自然高度（v1.5.72）。
+        // 之前是"先弹到半屏 45% 停住，上滑再吸到内容高度"：两段动画之间要改一次 expanded 状态
+        // 触发整块面板重组，实测"半屏→全屏"这段逐帧位移是 -194,-14,-44,-54 的抖动。
+        // 现在一次弹到底，全程只有图层位移，时长按行程线性放大（速度感与原来两段合计一致）。
+        // v1.5.72：先等内容高度量出来再起步——面板里 TrackInfoContent 组合两份（本体 + 隐藏测量副本）
+        // 加十几行文字排版，这段开销发生在面板还停在屏下（看不见）的时候，动画跑起来时排版已经就绪。
         LaunchedEffect(Unit) {
             var frames = 0
             while (contentH <= 1f && frames < 20) {
@@ -2259,8 +2296,9 @@ private fun TrackInfoSheet(song: Song, ctx: android.content.Context, onDismiss: 
                 frames++
             }
             withFrameNanos { }   // 再多让一帧画完
+            val target = if (contentH > 1f) contentH.coerceIn(halfH, screenH) else screenH
             sheetH.snapTo(0f)
-            sheetH.animateTo(halfH, tween(420, easing = FastOutSlowInEasing))
+            animateSheetTo(sheetH, target, sheetEntranceMs(target, halfH))
         }
         // 收起动画到 0 后移除。v1.5.72：不再用 LaunchedEffect(sheetH.value) 盯着动画值——
         // 那等于在组合里读动画状态，收放全程每帧重组一次整块面板（BoxWithConstraints + 十几行文字），
@@ -2271,8 +2309,11 @@ private fun TrackInfoSheet(song: Song, ctx: android.content.Context, onDismiss: 
                 // v1.5.72：收起一开始就把 sheetOpen 交回去，让封面/标题在面板往下滑的这段时间里
                 // 就开始淡回来；否则要等面板滑完才淡入，中间那几十毫秒封面是空的（录屏 f176~f180）
                 PlayerPage.sheetOpen = false
+                val start = sheetH.value
                 scope.launch {
-                    sheetH.animateTo(0f, tween(260, easing = FastOutSlowInEasing))
+                    // 一段式全高起步时行程更长，时长按行程放大，保持同样的观感速度
+                    val ms = (260f * (start / halfH).coerceAtLeast(1f)).coerceAtMost(420f)
+                    animateSheetTo(sheetH, 0f, ms)
                     onDismiss()
                 }
             }
@@ -2322,29 +2363,18 @@ private fun TrackInfoSheet(song: Song, ctx: android.content.Context, onDismiss: 
                             onDragEnd = {
                                 scope.launch {
                                     if (dismissing) return@launch
-                                    val v = sheetH.value
-                                    val down = dragStart - v      // 手指净往下挪了多少 px
-                                    val up = v - dragStart
+                                    val down = dragStart - sheetH.value   // 手指净往下挪了多少 px
                                     when {
-                                        // v1.5.72：往下拖过屏高 1/8 松手 —— 不管当前是半屏还是全屏，
+                                        // v1.5.72：往下拖过屏高 1/8 松手 —— 不管当前是什么高度，
                                         // 都直接整块收起（以前是全屏先吸回半屏，还要再拖一次才关）
                                         down >= screenH * closeFraction -> dismiss()
-                                        up >= upThreshold -> {
-                                            expanded = true
-                                            sheetH.animateTo(fullH, tween(300, easing = FastOutSlowInEasing))
-                                        }
-                                        // 没拖够：回到当前这一档
-                                        else -> sheetH.animateTo(
-                                            if (expanded) fullH else halfH,
-                                            tween(300, easing = FastOutSlowInEasing)
-                                        )
+                                        // 面板本来就是一段式全高，没拖够就回到内容高度
+                                        else -> animateSheetTo(sheetH, fullH, 240f)
                                     }
                                 }
                             },
                             onDragCancel = {
-                                scope.launch {
-                                    sheetH.animateTo(if (expanded) fullH else halfH, tween(300, easing = FastOutSlowInEasing))
-                                }
+                                scope.launch { animateSheetTo(sheetH, fullH, 240f) }
                             }
                         )
                     },

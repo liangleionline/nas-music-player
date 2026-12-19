@@ -163,6 +163,10 @@ object PlayerManager {
         unbind()
     }
 
+    // v1.5.72：点歌（重建整条队列）的令牌。后台构建 MediaItem 期间又点了一首时，
+    // 旧那次直接作废，不会把旧队列下发给播放器。
+    private var queueToken = 0
+
     private val playerListener = object : Player.Listener {
         override fun onMediaItemTransition(item: MediaItem?, reason: Int) {
             val idx = controller?.currentMediaItemIndex ?: return
@@ -266,13 +270,28 @@ object PlayerManager {
             return
         }
         _queue.value = songs
-        val items = songs.map { mediaItemOf(it) }
-        c.setMediaItems(items, startIndex, 0L)
-        c.prepare()
-        applyModeToController()
-        c.play()
-        // 点歌即保存（v1.4.82）：下次启动从这首歌继续
-        saveState()
+        // v1.5.72：界面立刻切到这一首（封面 / 标题 / 走马灯不用等控制器回调先回来）
+        _currentIndex.value = startIndex
+        // v1.5.72：一万多条 MediaItem 的构建挪到后台线程。
+        // 之前在 UI 线程上直接 songs.map { mediaItemOf(it) }，每个 MediaItem 还带 MediaMetadata 的 Bundle，
+        // 从列表点歌时这一下就要一两百毫秒（冷启动首次更久）：用户看到的就是"点了歌，播放页那一下卡住"，
+        // 300ms 的展开动画几乎整段被吞掉。现在 UI 只换队列引用，构建与下发都在后台完成。
+        val token = ++queueToken
+        scope.launch(Dispatchers.Default) {
+            val items = songs.map { mediaItemOf(it) }
+            withContext(Dispatchers.Main.immediate) {
+                // 期间又点了别的歌：这一次作废，避免把旧队列盖回去
+                if (token != queueToken) return@withContext
+                // 期间连接可能重新绑定过，用当下有效的 controller
+                val cc = controller ?: c
+                cc.setMediaItems(items, startIndex, 0L)
+                cc.prepare()
+                applyModeToController()
+                cc.play()
+                // 点歌即保存（v1.4.82）：下次启动从这首歌继续
+                saveState()
+            }
+        }
     }
 
     private fun mediaItemOf(s: Song): MediaItem = MediaItem.Builder()

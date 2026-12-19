@@ -216,6 +216,8 @@ internal object PlayerPage {
     private const val CLOSE_DRAG_FRACTION = 0.125f
     /** 录屏反解的软着陆曲线：controlX1=0.14 Y1=1.0 X2=0.30 Y2=1.0 */
     private val OPEN_EASING = CubicBezierEasing(0.14f, 1f, 0.30f, 1f)
+    /** v1.5.72：时间轴动画的单帧步进封顶（ms），超过它的长帧只按这个值推进，见 [animateClamped] */
+    private const val FRAME_STEP_CAP_MS = 40f
 
     internal fun attach(s: kotlinx.coroutines.CoroutineScope) {
         scope = s
@@ -235,24 +237,22 @@ internal object PlayerPage {
         // 冷开（这一页还没画过）多给 90ms：万一设备慢到连"等主线程空下来"都救不回来，
         // 至少还留得下一段看得见的位移，而不是一帧到位。
         val cold = !pageDrawn
-        val spec = tween<Float>(if (cold) TAP_OPEN_MS + 90 else TAP_OPEN_MS, easing = TAP_OPEN_EASING)
         visible = true
-        openAfterSettle(spec)
+        openAfterSettle(if (cold) TAP_OPEN_MS + 90f else TAP_OPEN_MS.toFloat())
     }
 
     /**
-     * v1.5.72：等这棵子树画出来、而且主线程确实空下来了，再从 0 起步播展开动画。
+     * v1.5.72：等这棵子树画出来，再从 0 起步播展开动画。
      *
-     * 为什么要等两步：
-     *  ① 冷开（从列表点歌、从搜索/详情直接开播）时，播放页**第一次**组合 + 排版 + 首次绘制
-     *     要一两百毫秒，这几帧全落在 tween 里，动画等于整段被吃掉 —— 用户看到的就是
-     *     "点了歌，播放页啪一下直接到位，没有展开动画"（实拍录屏 f20~f25：先静止 5 帧再整屏切）；
-     *  ② 光是"排完版"还不够：切歌那一下歌词解析、封面解码、歌曲详情读取会连着压几个长帧，
-     *     所以再看连续 3 帧的帧间隔，只要有一帧超过 45ms 就重新数。帧间隔用 [withFrameNanos]
-     *     的时间戳量，和屏幕实际出帧一致。
-     * 两步都有帧数上限兜底，最坏情况（设备一直卡）也不会超过约 0.5 秒。
+     * 冷开（从列表点歌、从搜索/详情直接开播）时，播放页**第一次**组合 + 排版 + 首次绘制
+     * 要一两百毫秒，这几帧全落在动画里，动画等于整段被吃掉 —— 用户看到的就是
+     * "点了歌，播放页啪一下直接到位，没有展开动画"（实拍录屏 f20~f25：先静止 5 帧再整屏切）。
+     *
+     * 光等绘制还不够（实测停顿发生在动画起步**之后**：切歌时构建一万多条 MediaItem、
+     * 封面调色板、首帧 JIT 连着压几个长帧），所以动画本身也换成按帧步进的
+     * [animateClamped]：卡住的那一帧只当 40ms 用，整段位移一定看得见。
      */
-    private fun openAfterSettle(spec: AnimationSpec<Float>) {
+    private fun openAfterSettle(durationMs: Float) {
         val sc = scope
         if (sc == null) {
             applyProgress(1f)
@@ -262,27 +262,46 @@ internal object PlayerPage {
         idleJob?.cancel()
         idleJob = null
         job = sc.launch {
-            // ① 等这一页真的画出来
+            // 等这一页真的画出来（最多 30 帧兜底）
             var frames = 0
             while (!pageDrawn && frames < 30) {
                 withFrameNanos { }
                 frames++
             }
-            // ② 再等 3 个"没被卡住"的连续帧
-            var last = withFrameNanos { it }
-            var quiet = 0
-            frames = 0
-            while (quiet < 3 && frames < 20) {
-                val now = withFrameNanos { it }
-                val dtMs = (now - last) / 1_000_000f
-                last = now
-                quiet = if (dtMs < 45f) quiet + 1 else 0
-                frames++
-            }
             if (progress != 0f) applyProgress(0f)
-            animate(progress, 1f, 0f, animationSpec = spec) { v, _ -> applyProgress(v) }
+            animateClamped(progress, 1f, durationMs, TAP_OPEN_EASING) { applyProgress(it) }
             if (progress != 1f) applyProgress(1f)
         }
+    }
+
+    /**
+     * v1.5.72：按"单帧最多认 [FRAME_STEP_CAP_MS] 毫秒"推进的时间轴动画。
+     *
+     * 系统自带的 animate 按 withFrameNanos 的真实时间戳推进：主线程一被卡住 250~300ms，
+     * 恢复后的那一帧就一次性把整段进度跳完 —— 实拍录屏 f97~f105 正是"一帧走完 84%，
+     * 再静止 33ms，然后 16/10/2/0 收尾"，用户话叫"点了歌直接闪进去，没有动画"。
+     * 这里把单帧步进封顶：卡住的那一帧只当 40ms 用，动画整体略拉长，但每一段位移都出得来。
+     * 正常 60fps（16.7ms）/ 30fps（33ms）都低于封顶值，不影响原本的时长与手感。
+     */
+    private suspend fun animateClamped(
+        from: Float,
+        to: Float,
+        durationMs: Float,
+        easing: androidx.compose.animation.core.Easing,
+        onValue: (Float) -> Unit,
+    ) {
+        val total = durationMs.coerceAtLeast(1f)
+        onValue(from)
+        var t = 0f
+        var last = withFrameNanos { it }
+        while (t < total) {
+            val now = withFrameNanos { it }
+            val dt = ((now - last) / 1_000_000f).coerceIn(0f, FRAME_STEP_CAP_MS)
+            last = now
+            t = (t + dt).coerceAtMost(total)
+            onValue(from + (to - from) * easing.transform(t / total))
+        }
+        onValue(to)
     }
 
     /** 收起：缩回底部播放条（v1.5.72：走 CLOSE_SPEC 弹簧，和展开同一套软着陆观感） */
