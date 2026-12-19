@@ -4,8 +4,8 @@ import android.app.Activity
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.AnimationSpec
 import androidx.compose.animation.core.CubicBezierEasing
-import androidx.compose.animation.core.FastOutLinearInEasing
 import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
@@ -187,7 +187,15 @@ internal object PlayerPage {
     private var idleJob: Job? = null
 
     private const val OPEN_MS = 560
-    private const val CLOSE_MS = 220
+    /**
+     * v1.5.72：收起不再用 220ms 的 tween 硬砸（FastOutLinearIn 是"越走越快"，30fps 下少数几帧要跳
+     * 200~340px，而且松手瞬间是从 0 速重新起步——录屏逐帧量到"169px/帧 → 15px/帧 → 再加速"，
+     * 用户看到的"掉帧/砸下去"就是这个速度断崖）。
+     * 改成和展开同一路的弹簧：临界阻尼（不反弹）、尾巴软着陆，位移单位是进度，
+     * 起手时把手指速度带进来（见 [animateTo] 的 initialVelocity），松手后第一帧的速度和手指连续。
+     */
+    private val CLOSE_SPEC: AnimationSpec<Float> =
+        spring(dampingRatio = 1f, stiffness = 250f, visibilityThreshold = 0.002f)
     /** v1.5.70：点按展开单独一条曲线 —— 0.3s，减速别那么"前重后轻"，
      *  让封面长大这段真的看得见（原来的 560ms 前 30% 就走完 80%，观感像 200ms 的收起动画） */
     private const val TAP_OPEN_MS = 300
@@ -215,10 +223,10 @@ internal object PlayerPage {
         animateTo(1f, tween(TAP_OPEN_MS, easing = TAP_OPEN_EASING))
     }
 
-    /** 收起：缩回底部播放条（录屏里收起比弹出快得多，约 180~220ms） */
+    /** 收起：缩回底部播放条（v1.5.72：走 CLOSE_SPEC 弹簧，和展开同一套软着陆观感） */
     fun close() {
         showQueue = false
-        animateTo(0f, tween(CLOSE_MS, easing = FastOutLinearInEasing))
+        animateTo(0f, CLOSE_SPEC)
     }
 
     // ---------------- 手指拖动 ----------------
@@ -284,7 +292,10 @@ internal object PlayerPage {
             val ms = (200 + 360 * (1f - progress)).toInt().coerceIn(200, 560)
             animateTo(1f, tween(ms, easing = OPEN_EASING))
         } else {
-            close()
+            // v1.5.72：收起把手指速度（px/s → 进度/秒，向下为负）带进弹簧——
+            // 录屏逐帧量过：松手前手指带 169px/帧，松手后动画第一帧只有 15px，
+            // 这个速度断崖就是"掉帧"的观感来源；带上初速后每一帧的速度是连续的。
+            animateTo(0f, CLOSE_SPEC, initialVelocity = -velocityY / h)
         }
     }
 
@@ -298,7 +309,18 @@ internal object PlayerPage {
         }
     }
 
-    private fun animateTo(target: Float, spec: AnimationSpec<Float>) {
+    /**
+     * 进度动画的唯一入口。
+     *
+     * [initialVelocity] 单位是"进度/秒"：从拖动松手起手时把手指速度带进来，
+     * 动画第一帧就沿着手指的方向继续走；不带的话弹簧从 0 速起步，
+     * 松手那一刻会看到"先顿一下再重新加速"（v1.5.72 修的就是这个）。
+     */
+    private fun animateTo(
+        target: Float,
+        spec: AnimationSpec<Float>,
+        initialVelocity: Float = 0f,
+    ) {
         val sc = scope
         if (sc == null) {
             applyProgress(target)
@@ -309,7 +331,10 @@ internal object PlayerPage {
         idleJob?.cancel()
         idleJob = null
         job = sc.launch {
-            animate(progress, target, animationSpec = spec) { v, _ -> applyProgress(v) }
+            animate(progress, target, initialVelocity, animationSpec = spec) { v, _ -> applyProgress(v) }
+            // 弹簧落在容差内就收，差 0.008 就是屏底残留一条十几 px 的页面；
+            // 收尾一律对齐到终点，后面 visible / scheduleIdleDispose 的判定才准。
+            if (progress != target) applyProgress(target)
             if (target <= 0f) scheduleIdleDispose()
         }
     }

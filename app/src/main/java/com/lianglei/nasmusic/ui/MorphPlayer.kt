@@ -899,14 +899,27 @@ private fun MarqueeOnceText(
     var fullWidth by remember(text) { mutableFloatStateOf(0f) }
     var overflow by remember(text) { mutableStateOf(false) }
     val scrolling = active && overflow
-    val offset = remember { Animatable(0f) }
+    val offset = remember(text) { Animatable(0f) }
+    // 滚到半路被收起/被换页时不瞬移归位：这期间仍用同一个双文本 Row 画，位移在 160ms 内滑回原位。
+    // 否则那一下标题会突然跳回起点（v1.5.72 补）。
+    var keepRow by remember(text) { mutableStateOf(false) }
     val gapPx = with(density) { MarqueeGap.toPx() }
 
     LaunchedEffect(restartKey, scrolling, fullWidth) {
-        if (!scrolling || fullWidth <= 0f) {
+        if (!scrolling) {
+            if (offset.value != 0f) {
+                keepRow = true
+                offset.animateTo(0f, tween(160))
+            }
+            keepRow = false
             offset.snapTo(0f)
             return@LaunchedEffect
         }
+        if (fullWidth <= 0f) {
+            offset.snapTo(0f)
+            return@LaunchedEffect
+        }
+        keepRow = true
         offset.snapTo(0f)
         val distance = fullWidth + gapPx
         val speedPx = with(density) { MarqueeSpeedPerSec.toPx() }.coerceAtLeast(1f)
@@ -914,10 +927,11 @@ private fun MarqueeOnceText(
         offset.animateTo(-distance, tween(durationMs, easing = LinearEasing))
         // 位移量 = 一整句 + 间距，与 0 位置画面完全等价，归零不会看到跳
         offset.snapTo(0f)
+        keepRow = false
     }
 
     Box(Modifier.fillMaxWidth().clipToBounds()) {
-        if (scrolling) {
+        if (scrolling || keepRow) {
             Row(
                 Modifier
                     .wrapContentWidth(Alignment.Start, unbounded = true)
@@ -953,8 +967,9 @@ private fun MarqueeOnceText(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 onTextLayout = { r ->
+                    // 只判"超没超宽"。这句排版在 morph 过程里每帧都在变，回写宽度会变成
+                    // 每帧一次重组（v1.5.72 掉帧的一个来源），精确宽度交给下面滚动分支的无约束排版。
                     overflow = r.hasVisualOverflow
-                    if (!r.hasVisualOverflow) fullWidth = r.size.width.toFloat()
                 }
             )
         }
