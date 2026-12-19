@@ -4,8 +4,8 @@ import android.app.Activity
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.AnimationSpec
 import androidx.compose.animation.core.CubicBezierEasing
-import androidx.compose.animation.core.FastOutLinearInEasing
 import androidx.compose.animation.core.animate
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
@@ -21,6 +21,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.animation.core.Animatable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
@@ -92,6 +93,15 @@ internal object PlayerPage {
     /** 队列页展开状态 */
     var showQueue by mutableStateOf(false)
 
+    /**
+     * v1.5.72：播放页子树是否已经画过至少一帧（由 [com.lianglei.nasmusic.ui.MorphPlayerHost] 在绘制阶段回报）。
+     *
+     * 只在"排完版"上做同步是不够的：量到的是组合+排版之后、**首次绘制**还有一两百毫秒
+     * （封面解码、歌词换行、烟雾那几层渐变第一帧都要铺），这部分同样落在 tween 里，
+     * 300ms 的动画一样被啃掉大半。所以这里认的是"这一页真的画出来了"。
+     */
+    internal var pageDrawn by mutableStateOf(false)
+
     /** 当前浮层高度（px）：拖动换算进度用，由浮层自己量出来 */
     internal var heightPx = 0f
 
@@ -142,9 +152,9 @@ internal object PlayerPage {
     /**
      * 播放页里的浮层（歌曲信息面板）是否正在显示。
      *
-     * morph 的封面与标题是播放页**之后**画的兄弟节点，层级天然在页面内容之上：
-     * 面板弹出来时，遮罩只能压暗页面内容，压不暗这两块，于是看上去"封面把面板盖住了"、
-     * "标题特别亮、不像在遮罩下面"。所以面板一开就让这两块让位（淡出）。
+     * v1.5.72：它现在决定面板**在哪儿被组合**——由 MorphPlayerHost 在封面 / 标题之后画，
+     * 层级压在它们上面，面板往上弹是把封面盖住（没盖到的那一截照旧看得见），
+     * 不再靠把封面、标题淡出到透明来让位（那样观感就是"一开更多，封面凭空消失"）。
      */
     internal var sheetOpen by mutableStateOf(false)
 
@@ -155,6 +165,9 @@ internal object PlayerPage {
     /** 手指正在拖动：拖动期间任何"量出来的几何"都不许回填，否则封面会被顶一下（v1.5.69） */
     @Volatile
     internal var gestureActive = false
+
+    /** 本次拖动开始时的展开进度：松手时按"净位移"判定开合，而不是看当前进度到没到一半（v1.5.72） */
+    private var dragStartProgress = 0f
 
     /**
      * 回填底部控件高度。
@@ -184,48 +197,143 @@ internal object PlayerPage {
     private var idleJob: Job? = null
 
     private const val OPEN_MS = 560
-    private const val CLOSE_MS = 220
+    /**
+     * v1.5.72：收起不再用 220ms 的 tween 硬砸（FastOutLinearIn 是"越走越快"，30fps 下少数几帧要跳
+     * 200~340px，而且松手瞬间是从 0 速重新起步——录屏逐帧量到"169px/帧 → 15px/帧 → 再加速"，
+     * 用户看到的"掉帧/砸下去"就是这个速度断崖）。
+     * 改成和展开同一路的弹簧：临界阻尼（不反弹）、尾巴软着陆，位移单位是进度，
+     * 起手时把手指速度带进来（见 [animateTo] 的 initialVelocity），松手后第一帧的速度和手指连续。
+     */
+    private val CLOSE_SPEC: AnimationSpec<Float> =
+        spring(dampingRatio = 1f, stiffness = 250f, visibilityThreshold = 0.002f)
     /** v1.5.70：点按展开单独一条曲线 —— 0.3s，减速别那么"前重后轻"，
      *  让封面长大这段真的看得见（原来的 560ms 前 30% 就走完 80%，观感像 200ms 的收起动画） */
     private const val TAP_OPEN_MS = 300
     private val TAP_OPEN_EASING = CubicBezierEasing(0.22f, 0.68f, 0.24f, 1f)
     /** v1.5.70：往上拖过屏高 1/8 松手就展开（progress 与拖动距离 1:1，屏高 = 1） */
     private const val OPEN_DRAG_FRACTION = 0.125f
+    /** v1.5.72：从展开态往下拖过屏高 1/8 松手就收回（和展开对称） */
+    private const val CLOSE_DRAG_FRACTION = 0.125f
     /** 录屏反解的软着陆曲线：controlX1=0.14 Y1=1.0 X2=0.30 Y2=1.0 */
     private val OPEN_EASING = CubicBezierEasing(0.14f, 1f, 0.30f, 1f)
+    /** v1.5.72：时间轴动画的单帧步进封顶（ms），超过它的长帧只按这个值推进，见 [animateClamped] */
+    // v1.5.73：40 -> 32。冷开时每一帧都可能很长，封顶越小、长帧被切成的段数越多，
+    // 位移越不容易被两三帧吃完；60fps(16.7ms) 不受影响，30fps(33ms) 只慢一点点。
+    private const val FRAME_STEP_CAP_MS = 32f
 
     internal fun attach(s: kotlinx.coroutines.CoroutineScope) {
         scope = s
     }
 
     /**
-     * 点按播放条弹出：纯平移 + 软着陆曲线。
+     * 点按弹出：纯平移 + 软着陆曲线。
      * 录屏里点按弹出的封面纹理宽度全程不变（不缩放）、亮度不变（不淡入），所以这里 scaleMix 归零。
+     *
+     * v1.5.72：起手一律先等主线程空下来（见 [openAfterSettle]）——
+     * 从播放条点开时页面早就组合好了，代价只有两三帧（≈30ms，看不出来），
+     * 但从列表点歌时这一下是冷开，组合 + 首次绘制全在 tween 前面那一两百毫秒里，不隔离就看不到动画。
      */
     fun openFromTap(showQueuePage: Boolean = false) {
         showQueue = showQueuePage
-        visible = true
         scaleMix = 0f
-        // v1.5.70：点按展开走 0.3s 的减速曲线，封面从小图标长到页面那块的过程看得清
-        animateTo(1f, tween(TAP_OPEN_MS, easing = TAP_OPEN_EASING))
+        // 冷开（这一页还没画过）多给 90ms：万一设备慢到连"等主线程空下来"都救不回来，
+        // 至少还留得下一段看得见的位移，而不是一帧到位。
+        val cold = !pageDrawn
+        visible = true
+        // v1.5.73：冷开时长再放宽到 480ms。冷开那几帧必然掉帧，时长给足，
+        // 就算掉掉一半帧，剩下的位移也足够看清是"展开"而不是"闪现"。
+        openAfterSettle(if (cold) TAP_OPEN_MS + 180f else TAP_OPEN_MS.toFloat())
     }
 
-    /** 收起：缩回底部播放条（录屏里收起比弹出快得多，约 180~220ms） */
+    /**
+     * v1.5.72：等这棵子树画出来，再从 0 起步播展开动画。
+     *
+     * 冷开（从列表点歌、从搜索/详情直接开播）时，播放页**第一次**组合 + 排版 + 首次绘制
+     * 要一两百毫秒，这几帧全落在动画里，动画等于整段被吃掉 —— 用户看到的就是
+     * "点了歌，播放页啪一下直接到位，没有展开动画"（实拍录屏 f20~f25：先静止 5 帧再整屏切）。
+     *
+     * 光等绘制还不够（实测停顿发生在动画起步**之后**：切歌时构建一万多条 MediaItem、
+     * 封面调色板、首帧 JIT 连着压几个长帧），所以动画本身也换成按帧步进的
+     * [animateClamped]：卡住的那一帧只当 40ms 用，整段位移一定看得见。
+     */
+    private fun openAfterSettle(durationMs: Float) {
+        val sc = scope
+        if (sc == null) {
+            applyProgress(1f)
+            return
+        }
+        job?.cancel()
+        idleJob?.cancel()
+        idleJob = null
+        job = sc.launch {
+            // 等这一页真的画出来。v1.5.73：兜底从"30 帧"改成"600ms"——
+            // 冷开时单帧可能长达一两百毫秒，按帧数等会把点击后的静止拖到好几秒；
+            // 画出来之后再多让两帧，把首帧绘制的尾巴（封面上传、烟雾渐变）也让过去，
+            // 动画起步时主线程才是真的空的。
+            val waitStart = withFrameNanos { it }
+            while (!pageDrawn && withFrameNanos { it } - waitStart < 600_000_000L) {
+                // withFrameNanos 本身就是等下一帧
+            }
+            withFrameNanos { }
+            withFrameNanos { }
+            if (progress != 0f) applyProgress(0f)
+            animateClamped(progress, 1f, durationMs, TAP_OPEN_EASING) { applyProgress(it) }
+            if (progress != 1f) applyProgress(1f)
+        }
+    }
+
+    /**
+     * v1.5.72：按"单帧最多认 [FRAME_STEP_CAP_MS] 毫秒"推进的时间轴动画。
+     *
+     * 系统自带的 animate 按 withFrameNanos 的真实时间戳推进：主线程一被卡住 250~300ms，
+     * 恢复后的那一帧就一次性把整段进度跳完 —— 实拍录屏 f97~f105 正是"一帧走完 84%，
+     * 再静止 33ms，然后 16/10/2/0 收尾"，用户话叫"点了歌直接闪进去，没有动画"。
+     * 这里把单帧步进封顶：卡住的那一帧只当 40ms 用，动画整体略拉长，但每一段位移都出得来。
+     * 正常 60fps（16.7ms）/ 30fps（33ms）都低于封顶值，不影响原本的时长与手感。
+     */
+    private suspend fun animateClamped(
+        from: Float,
+        to: Float,
+        durationMs: Float,
+        easing: androidx.compose.animation.core.Easing,
+        onValue: (Float) -> Unit,
+    ) {
+        val total = durationMs.coerceAtLeast(1f)
+        onValue(from)
+        var t = 0f
+        var last = withFrameNanos { it }
+        while (t < total) {
+            val now = withFrameNanos { it }
+            val dt = ((now - last) / 1_000_000f).coerceIn(0f, FRAME_STEP_CAP_MS)
+            last = now
+            t = (t + dt).coerceAtMost(total)
+            onValue(from + (to - from) * easing.transform(t / total))
+        }
+        onValue(to)
+    }
+
+    /** 收起：缩回底部播放条（v1.5.72：走 CLOSE_SPEC 弹簧，和展开同一套软着陆观感） */
     fun close() {
         showQueue = false
-        animateTo(0f, tween(CLOSE_MS, easing = FastOutLinearInEasing))
+        // 面板跟着页面一起退场：它现在是画在封面之后的兄弟层，不收掉就会留在缩小的容器里
+        sheetOpen = false
+        animateTo(0f, CLOSE_SPEC)
     }
 
     // ---------------- 手指拖动 ----------------
 
-    /** 手指按下：先把页面组合出来（进度仍是 0，看不见），后面拖动/点开就不用等首帧 */
-    fun prewarm() {
+    /**
+     * 手指按下：先把页面组合出来（进度仍是 0，看不见），后面拖动/点开就不用等首帧。
+     * [holdMs] 是组合好之后保留多久再释放：手指按下默认 1.5s；
+     * v1.5.73 冷启动空闲预热传 30s，覆盖"打开 App 后点第一首歌"这个最常见的冷开场景。
+     */
+    fun prewarm(holdMs: Long = 1500L) {
         idleJob?.cancel()
         idleJob = null
         if (!visible) visible = true
-        // 只是按下没拖也没点（比如横向滑走切歌）→ 1.5s 后释放，不让它一直空跑
+        // 只是按下没拖也没点（比如横向滑走切歌）→ holdMs 后释放，不让它一直空跑
         idleJob = scope?.launch {
-            delay(1500)
+            delay(holdMs)
             if (progress <= 0.001f && scaleMix == 0f) visible = false
         }
     }
@@ -236,6 +344,7 @@ internal object PlayerPage {
         idleJob?.cancel()
         idleJob = null
         if (h > 0f) heightPx = h
+        dragStartProgress = progress
         gestureActive = true
         visible = true
         scaleMix = 1f
@@ -254,14 +363,22 @@ internal object PlayerPage {
         if (blocking != b) blocking = b
     }
 
-    /** 松手：按速度 / 拖过的距离决定开还是收 */
+    /** 松手：按速度 / 净拖过的距离决定开还是收 */
     fun dragEnd(velocityY: Float) {
         gestureActive = false
+        val h = heightPx.coerceAtLeast(1f)
+        // 净位移（px，正数 = 手指往下拖了多远）：进度与拖动距离 1:1，乘回屏高就是像素
+        val dragDown = (dragStartProgress - progress) * h
         // v1.5.70：展开阈值从"过一半"降到"拖过屏高 1/8"——往上拉一点点再松手就直接开完，
         // 不用非得拖到屏幕中间，手感不再老是回弹（progress 与拖动距离是 1:1，屏高=1）。
+        // v1.5.72：往回（收起方向）对称处理——从展开态往下拖过屏高 1/8，松手就直接收回。
+        // 之前只认"当前进度过没过一半"，所以往下拖一小段松手会弹回展开态。
+        // 从播放条起手的拖动仍按"往上拖过 1/8"判开，两侧都不看当前进度落在哪儿。
         val open = when {
             velocityY <= -1100f -> true
             velocityY >= 1100f -> false
+            dragStartProgress >= 0.999f && dragDown >= h * CLOSE_DRAG_FRACTION -> false
+            dragStartProgress <= 0.001f && -dragDown >= h * OPEN_DRAG_FRACTION -> true
             progress >= 0.5f -> true
             else -> progress >= OPEN_DRAG_FRACTION
         }
@@ -270,7 +387,10 @@ internal object PlayerPage {
             val ms = (200 + 360 * (1f - progress)).toInt().coerceIn(200, 560)
             animateTo(1f, tween(ms, easing = OPEN_EASING))
         } else {
-            close()
+            // v1.5.72：收起把手指速度（px/s → 进度/秒，向下为负）带进弹簧——
+            // 录屏逐帧量过：松手前手指带 169px/帧，松手后动画第一帧只有 15px，
+            // 这个速度断崖就是"掉帧"的观感来源；带上初速后每一帧的速度是连续的。
+            animateTo(0f, CLOSE_SPEC, initialVelocity = -velocityY / h)
         }
     }
 
@@ -284,7 +404,18 @@ internal object PlayerPage {
         }
     }
 
-    private fun animateTo(target: Float, spec: AnimationSpec<Float>) {
+    /**
+     * 进度动画的唯一入口。
+     *
+     * [initialVelocity] 单位是"进度/秒"：从拖动松手起手时把手指速度带进来，
+     * 动画第一帧就沿着手指的方向继续走；不带的话弹簧从 0 速起步，
+     * 松手那一刻会看到"先顿一下再重新加速"（v1.5.72 修的就是这个）。
+     */
+    private fun animateTo(
+        target: Float,
+        spec: AnimationSpec<Float>,
+        initialVelocity: Float = 0f,
+    ) {
         val sc = scope
         if (sc == null) {
             applyProgress(target)
@@ -295,7 +426,10 @@ internal object PlayerPage {
         idleJob?.cancel()
         idleJob = null
         job = sc.launch {
-            animate(progress, target, animationSpec = spec) { v, _ -> applyProgress(v) }
+            animate(progress, target, initialVelocity, animationSpec = spec) { v, _ -> applyProgress(v) }
+            // 弹簧落在容差内就收，差 0.008 就是屏底残留一条十几 px 的页面；
+            // 收尾一律对齐到终点，后面 visible / scheduleIdleDispose 的判定才准。
+            if (progress != target) applyProgress(target)
             if (target <= 0f) scheduleIdleDispose()
         }
     }

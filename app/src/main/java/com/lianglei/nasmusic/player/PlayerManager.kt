@@ -15,6 +15,8 @@ import com.lianglei.nasmusic.data.Song
 import com.lianglei.nasmusic.data.StatsStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -163,9 +165,23 @@ object PlayerManager {
         unbind()
     }
 
+    // v1.5.72：点歌（重建整条队列）的令牌。后台构建 MediaItem 期间又点了一首时，
+    // 旧那次直接作废，不会把旧队列下发给播放器。
+    private var queueToken = 0
+
+    // v1.5.73-cold2：延迟下发期间的待生效目标。>=0 表示界面已经乐观切到这一首、
+    // 但控制器里还是旧队列——这段时间 tick() 的 500ms 校正和旧队列的切歌回调
+    // 都不能把 _currentIndex 拽回旧歌，否则封面会先跳回上一首、半秒后才换到新歌；
+    // 快速连点时还会把中间那首依次演一遍（1→2→3）。新一次点歌直接取消旧任务，
+    // 只让最后一次生效。
+    private var pendingApplyJob: Job? = null
+    private var pendingApplyIndex = -1
+
     private val playerListener = object : Player.Listener {
         override fun onMediaItemTransition(item: MediaItem?, reason: Int) {
             val idx = controller?.currentMediaItemIndex ?: return
+            // v1.5.73-cold2：待下发期间旧队列的切歌回调不许覆盖乐观下标（见 pendingApplyIndex）
+            if (pendingApplyIndex >= 0 && idx != pendingApplyIndex) return
             if (controller?.mediaItemCount ?: 0 > 0) {
                 _currentIndex.value = idx
                 _durationMs.value = controller?.duration?.coerceAtLeast(0) ?: 0
@@ -251,28 +267,85 @@ object PlayerManager {
         _bound.value = false
     }
 
-    fun playQueue(songs: List<Song>, startIndex: Int) {
+    /**
+     * [deferApplyMs]：把 setMediaItems/prepare/play 下发给控制器的时机往后推。
+     * v1.5.73：从列表点歌时默认推 450ms——一万多条 MediaItem 下发到 MediaSession
+     * 是主线程上的一次大 IPC，之前它正好落在展开动画中间（后台构建一完成就下发），
+     * 冷启动时这一下能卡住一两百毫秒，动画被啃掉大半。队列引用和当前下标照常
+     * 立刻更新（封面/标题/走马灯马上切到新歌），只是出声晚约半秒。
+     * 播放页已经开着的场景（队列页点歌）传 0，不延迟。
+     * v1.5.73-cold2：同队列切歌不走这条延迟路（直接 seekTo，见函数内）；
+     * 只有换了一条队列才延迟下发，且延迟期间界面下标不被 tick 拽回旧歌。
+     */
+    fun playQueue(songs: List<Song>, startIndex: Int, deferApplyMs: Long = 450L) {
         val c = controller ?: run {
             return
         }
-        // v1.4.87 幂等（轻量）：只按 size + 起始曲目 id 判断，避免 12309 首歌全列表 equals 比较。
+        if (startIndex !in songs.indices) return
+        // v1.5.73-cold2：同队列快切。之前只要换歌就整条重建一万多条 MediaItem
+        // 再延迟 450ms 下发——哪怕点的就是当前队列里的另一首。控制器里已经
+        // 装着这条队列时直接 seekTo 就行：封面立刻换、出声不延迟，也不用等动画。
+        // 判定要够严：长度/首/尾/目标曲目都对上，且没有待下发的旧任务
+        // （有待下发说明控制器里装的还不是 _queue 这条），且控制器当前曲目
+        // 正是界面显示的那首——三者缺一就走下面整条下发的老路。
         val cur = _queue.value
-        val sameQueue = cur.size == songs.size &&
-                songs.isNotEmpty() && cur.firstOrNull()?.id == songs.first().id
-        if (sameQueue && _currentIndex.value == startIndex) {
-            // v1.5.2：快捷分支也要下发模式，避免底层 shuffle 与界面显示不一致
+        val sameQueue = cur.size == songs.size && songs.isNotEmpty() &&
+                cur.firstOrNull()?.id == songs.first().id &&
+                cur.lastOrNull()?.id == songs.last().id &&
+                cur[startIndex].id == songs[startIndex].id
+        val controllerHasQueue = pendingApplyIndex < 0 &&
+                c.mediaItemCount == songs.size &&
+                c.currentMediaItem?.mediaId ==
+                cur.getOrNull(_currentIndex.value)?.id?.toString()
+        if (sameQueue && controllerHasQueue) {
+            queueToken++
+            pendingApplyJob?.cancel()
+            pendingApplyJob = null
+            pendingApplyIndex = -1
+            val wasSameIndex = _currentIndex.value == startIndex
+            _queue.value = songs
+            _currentIndex.value = startIndex
             applyModeToController()
-            if (c.playbackState != Player.STATE_READY) { c.prepare(); c.play() } else if (!c.isPlaying) { c.play() }
+            if (wasSameIndex) {
+                if (c.playbackState != Player.STATE_READY) { c.prepare(); c.play() }
+                else if (!c.isPlaying) { c.play() }
+            } else {
+                _positionMs.value = 0L
+                _durationMs.value = 0L
+                c.seekTo(startIndex, 0L)
+                if (c.playbackState == Player.STATE_IDLE ||
+                    c.playbackState == Player.STATE_ENDED) c.prepare()
+                c.play()
+            }
             return
         }
         _queue.value = songs
-        val items = songs.map { mediaItemOf(it) }
-        c.setMediaItems(items, startIndex, 0L)
-        c.prepare()
-        applyModeToController()
-        c.play()
-        // 点歌即保存（v1.4.82）：下次启动从这首歌继续
-        saveState()
+        // v1.5.72：界面立刻切到这一首（封面 / 标题 / 走马灯不用等控制器回调先回来）
+        _currentIndex.value = startIndex
+        _positionMs.value = 0L
+        _durationMs.value = 0L
+        // v1.5.73-cold2：取消上一次还没下发的任务，快速连点只生效最后一次；
+        // 构建与延迟并行，总等待是 max(构建, defer) 而不是两者相加。
+        val token = ++queueToken
+        pendingApplyIndex = startIndex
+        pendingApplyJob?.cancel()
+        pendingApplyJob = scope.launch {
+            val built = async(Dispatchers.Default) { songs.map { mediaItemOf(it) } }
+            if (deferApplyMs > 0L) delay(deferApplyMs)
+            val items = built.await()
+            withContext(Dispatchers.Main.immediate) {
+                if (token != queueToken) return@withContext
+                pendingApplyIndex = -1
+                pendingApplyJob = null
+                val cc = controller ?: c
+                cc.setMediaItems(items, startIndex, 0L)
+                cc.prepare()
+                applyModeToController()
+                cc.play()
+                // 点歌即保存（v1.4.82）：下次启动从这首歌继续
+                saveState()
+            }
+        }
     }
 
     private fun mediaItemOf(s: Song): MediaItem = MediaItem.Builder()
@@ -427,6 +500,11 @@ object PlayerManager {
     }
 
     fun clearQueue() {
+        // v1.5.73-cold2：待下发的队列一并作废，别清空后又被延迟任务复活
+        queueToken++
+        pendingApplyJob?.cancel()
+        pendingApplyJob = null
+        pendingApplyIndex = -1
         controller?.stop()
         controller?.clearMediaItems()
         _queue.value = emptyList()
@@ -475,8 +553,10 @@ object PlayerManager {
         if (q.isEmpty()) return
         // 保存完整队列（songId 列表）：下次启动按 id 重建队列，精确恢复到当时正在播的列表
         val ids = org.json.JSONArray(q.map { it.id.toString() }).toString()
-        val index = c.currentMediaItemIndex
-        val pos = c.currentPosition
+        // v1.5.73-cold2：待下发期间控制器还是旧队列，它的下标/进度配上新队列
+        // 的 ids 存下去，下次恢复就会错位；这时按界面乐观下标存、进度归零。
+        val index = if (pendingApplyIndex >= 0) _currentIndex.value else c.currentMediaItemIndex
+        val pos = if (pendingApplyIndex >= 0) 0L else c.currentPosition
         val source = com.lianglei.nasmusic.data.SourceManager.current.value.name
         // v1.5.8：apply() 是异步落盘，装新版 APK（进程被 force-stop）时最后一次写入可能没落盘；
         // 改为 IO 线程上 commit() 同步落盘，保证"更新前那一刻"的进度不丢。
@@ -599,16 +679,22 @@ object PlayerManager {
         if (_isPlaying.value != c.isPlaying) _isPlaying.value = c.isPlaying
         val isBuffering = c.playbackState == Player.STATE_BUFFERING
         if (_buffering.value != isBuffering) _buffering.value = isBuffering
-        _positionMs.value = c.currentPosition
-        _durationMs.value = c.duration.coerceAtLeast(0)
-        // Sync current index in case onMediaItemTransition was missed
-        // Only sync if controller actually has items (avoids resetting to 0 on rebind when service was killed)
-        if (c.mediaItemCount > 0 && c.currentMediaItemIndex != _currentIndex.value) {
-            _currentIndex.value = c.currentMediaItemIndex
+        // v1.5.73-cold2：待下发期间控制器里还是旧歌，它的进度/时长/下标
+        // 都不能写回界面——旧实现每 500ms 校正一次，正好把点歌时乐观切好的
+        // 封面拽回上一首，等延迟下发落地才再换回来，这就是"封面晚半秒"。
+        if (pendingApplyIndex < 0) {
+            _positionMs.value = c.currentPosition
+            _durationMs.value = c.duration.coerceAtLeast(0)
+            // Sync current index in case onMediaItemTransition was missed
+            // Only sync if controller actually has items (avoids resetting to 0 on rebind when service was killed)
+            if (c.mediaItemCount > 0 && c.currentMediaItemIndex != _currentIndex.value) {
+                _currentIndex.value = c.currentMediaItemIndex
+            }
         }
         // 每 ~30s 持久化一次当前播放位置（进程被杀时最多丢失 30s 进度）
         tickCount++
         if (tickCount % 60 == 0) saveState()
+        if (pendingApplyIndex >= 0) return
         // 播放计数：本轮播放满 15 秒计一次（统计页"按播放次数"数据源）；单曲循环每圈各计一次
         if (c.isPlaying) {
             val idx = _currentIndex.value

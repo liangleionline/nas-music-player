@@ -4,9 +4,9 @@ import android.app.Activity
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.LinearOutSlowInEasing
 import androidx.compose.animation.core.animate
-import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.gestures.awaitFirstDown
@@ -25,6 +25,8 @@ import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.wrapContentWidth
 import androidx.compose.foundation.shape.CornerSize
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -50,6 +52,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
@@ -68,6 +71,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowInsetsControllerCompat
@@ -79,6 +83,7 @@ import com.lianglei.nasmusic.data.Song
 import com.lianglei.nasmusic.player.PlayMode
 import com.lianglei.nasmusic.player.PlayerManager
 import com.lianglei.nasmusic.ui.screens.PlayerScreen
+import com.lianglei.nasmusic.ui.screens.TrackInfoSheet
 import com.lianglei.nasmusic.ui.screens.QueueScreen
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -163,6 +168,20 @@ private const val COVER_FADE_MS = 220
 internal fun MorphPlayerHost() {
     val scope = rememberCoroutineScope()
     LaunchedEffect(scope) { PlayerPage.attach(scope) }
+
+    // v1.5.73：冷启动空闲预热。播放页第一次组合（PlayerScreen 两千多行 + 歌词/调色板/
+    // 烟雾背景的首帧）是冷开点歌时动效被吃掉的主因——之前只能在点击之后等它画完，
+    // 等的那几百毫秒用户看到的就是"点了没反应，然后啪一下到位"。
+    // 现在 App 打开约 1.5s 后（首页首帧和曲库恢复都过去了）趁空闲先把播放页
+    // 在播放条高度下组合+画一帧并保留 30s：类加载、文本排版缓存、封面解码、
+    // 歌词与调色板的首轮计算都提前做完，用户点第一首歌时只剩切歌本身的增量工作。
+    // 进度始终为 0、背景 alpha 为 0，预热期间画面上什么都看不到。
+    LaunchedEffect(Unit) {
+        delay(1500)
+        if (PlayerPage.progress == 0f && !PlayerPage.visible) {
+            PlayerPage.prewarm(holdMs = 30_000L)
+        }
+    }
 
     val queue by PlayerManager.queue.collectAsStateWithLifecycle()
     val currentIndex by PlayerManager.currentIndex.collectAsStateWithLifecycle()
@@ -272,21 +291,22 @@ internal fun MorphPlayerHost() {
     val barButtonsOn by remember { derivedStateOf { PlayerPage.progress < 0.34f } }
     val blocking = PlayerPage.blocking
 
-    // v1.5.71：歌曲信息面板弹出来时，封面 / 标题这两块必须让位。
-    // 它们是播放页之后的兄弟节点，层级天然在页面内容（含面板与遮罩）之上，
-    // 不处理就会看到"封面把面板压住""标题特别亮、不像在遮罩底下"。
-    val sheetAlpha by animateFloatAsState(
-        targetValue = if (PlayerPage.sheetOpen) 0f else 1f,
-        animationSpec = tween(160),
-        label = "morphSheetHide"
-    )
+    // v1.5.72：歌曲信息面板不再让封面/标题淡出。
+    // 以前（v1.5.71）封面和标题是播放页之后的兄弟节点，层级压在页面内容（含面板）之上，
+    // 所以只能在面板弹出时把它们淡掉——观感就是"一开更多，封面凭空消失"。
+    // 现在面板改到这两个节点**之后**组合（见文件末尾的 TrackInfoSheet），
+    // 层级自然压在封面之上：面板从下往上把它盖住，没盖到的那一截还看得见。封面不再淡出。
 
     val ctx = LocalContext.current
     val activity = ctx as? Activity
     // 播放页是深色底：它可见时状态栏图标必须是白的（首页白天主题是深色图标）
-    LaunchedEffect(PlayerPage.visible) {
+    // v1.5.73：状态栏图标颜色只认"页面真的露出来了"（progress>0.02），不再认 visible——
+    // visible 现在会在冷启动预热时提前为真（进度还是 0），按旧逻辑首页状态栏图标
+    // 会被提前刷成白色，在浅色首页上几乎看不见。
+    val pageRevealed by remember { derivedStateOf { PlayerPage.progress > 0.02f } }
+    LaunchedEffect(pageRevealed) {
         val w = activity?.window ?: return@LaunchedEffect
-        WindowInsetsControllerCompat(w, w.decorView).isAppearanceLightStatusBars = !PlayerPage.visible
+        WindowInsetsControllerCompat(w, w.decorView).isAppearanceLightStatusBars = !pageRevealed
     }
     DisposableEffect(Unit) {
         onDispose {
@@ -506,15 +526,31 @@ internal fun MorphPlayerHost() {
         ) {
             // 2.1 播放页本身：排版与 main 完全一致，只是它的封面和标题由下面两个节点代替
             if (pageOn) {
-                PlayerScreen(
-                    onOpenQueue = { PlayerPage.showQueue = true },
-                    backgroundRunning = blocking,
-                    onClose = { PlayerPage.close() },
-                    openProgress = { PlayerPage.progress },
-                    contentMix = { 1f },   // 文字层按进度淡入；缩放被 morphMode 关掉
-                    morphMode = true,
-                    morphControlsOn = controlsOn,
-                )
+                DisposableEffect(Unit) {
+                    onDispose { PlayerPage.pageDrawn = false }
+                }
+                // v1.5.72：告诉 PlayerPage "这一页真的画出来了"，点开的展开动画等的就是它。
+                // 只报"排完版"不够——首次绘制（封面解码、歌词换行、烟雾渐变第一帧）还要一两百毫秒，
+                // 那几帧同样会把 300ms 的 tween 吃掉；这个钩子落在绘制阶段，是最晚也最准的时机。
+                Box(
+                    Modifier.fillMaxSize().drawWithContent {
+                        drawContent()
+                        // v1.5.73：先画完内容再回报。以前在 drawContent 之前就置位，
+                        // 等动画的那边一看到 pageDrawn 就起步，首帧绘制的后半截
+                        // （封面/烟雾的图层记录）正好压在动画第一帧上。
+                        if (!PlayerPage.pageDrawn) PlayerPage.pageDrawn = true
+                    }
+                ) {
+                    PlayerScreen(
+                        onOpenQueue = { PlayerPage.showQueue = true },
+                        backgroundRunning = blocking,
+                        onClose = { PlayerPage.close() },
+                        openProgress = { PlayerPage.progress },
+                        contentMix = { 1f },   // 文字层按进度淡入；缩放被 morphMode 关掉
+                        morphMode = true,
+                        morphControlsOn = controlsOn,
+                    )
+                }
             }
 
             // 2.2 唯一那张封面：播放条 40dp 小方图 → 页面里那块方图（手机=整宽，平板=左栏）
@@ -530,7 +566,6 @@ internal fun MorphPlayerHost() {
                 radiusStart = coverRadiusStart,
                 radiusEnd = targetRadiusEnd,
                 fitInside = wide,
-                sheetAlpha = sheetAlpha,
             )
 
             // 2.3 唯一那份标题 / 歌手：从"封面右边"长到页面里的标题位（手机顶部 / 平板右栏）
@@ -553,8 +588,20 @@ internal fun MorphPlayerHost() {
                 barArtistColor = onBarDim,
                 dragPx = dragPx,
                 hintOn = hintOn,
-                sheetAlpha = sheetAlpha,
             )
+
+            // 2.35 歌曲信息（更多）面板：v1.5.72 挪到封面/标题**之后**组合，层级压在它们上面。
+            // 这样面板往上弹的时候是把封面盖住（没盖到的那一截照旧看得见），
+            // 而不是像以前那样让封面淡出——观感上"一开更多封面就凭空消失"。
+            // 也顺带干掉了那 160ms 的 sheetAlpha：它以前在组合里读动画状态，
+            // 面板每弹/收一次整个外壳就跟着重组 160ms。
+            if (PlayerPage.sheetOpen && pageOn && song != null) {
+                TrackInfoSheet(
+                    song = song,
+                    ctx = ctx,
+                    onDismiss = { PlayerPage.sheetOpen = false },
+                )
+            }
 
             // 2.4 播放条右侧两个按钮：只在播放条状态存在，随面板洗色淡出
             if (barButtonsOn) {
@@ -620,8 +667,6 @@ private fun MorphCover(
     radiusStart: Float,
     radiusEnd: Float,
     fitInside: Boolean,
-    /** 歌曲信息面板打开时淡出（它画在面板之上，不淡出就会把面板压住） */
-    sheetAlpha: Float = 1f,
 ) {
     // 换歌时原地交叉溶解（不位移、不缩放），与播放条原来的处理一致
     val key = song?.let { "${it.id}|${it.coverId}|${it.albumId}" } ?: ""
@@ -636,6 +681,18 @@ private fun MorphCover(
         }
         if (key.isEmpty()) {
             previous = null; shown = null; shownKey = ""; return@LaunchedEffect
+        }
+        // v1.5.73-cold2：展开动画进行中、或上一张封面还没淡完就又换歌（快速连点）时
+        // 直接切到最新封面，不再把中间那首垫在下面演一遍交叉溶解——
+        // 否则快速切到第三首时，封面会从第一首、第二首依次闪过去。
+        val snap = fade.value < 0.99f ||
+                (PlayerPage.progress > 0.005f && PlayerPage.progress < 0.98f)
+        if (snap) {
+            previous = null
+            shown = song
+            shownKey = key
+            fade.snapTo(1f)
+            return@LaunchedEffect
         }
         previous = shown
         shown = song
@@ -690,8 +747,6 @@ private fun MorphCover(
                     clip = true
                     // 播放页里左滑封面时，外面这张封面跟着滑走（歌词从右边进来）
                     translationX = PlayerPage.coverSlidePx
-                    // 歌曲信息面板开着时整块淡出（它层级在面板之上）
-                    alpha = sheetAlpha
                 }
         ) {
             previous?.let {
@@ -740,7 +795,6 @@ private fun MorphTitle(
     dragPx: Float,
     hintOn: Boolean,
     /** 歌曲信息面板打开时淡出（它画在面板之上） */
-    sheetAlpha: Float = 1f,
 ) {
     val titleSp by remember {
         derivedStateOf {
@@ -765,6 +819,13 @@ private fun MorphTitle(
     val artistColor = lerp(barArtistColor, Color.White.copy(alpha = 0.6f), mix)
     val weight = if (mixStep >= 4) FontWeight.Medium else FontWeight.SemiBold
     val gapDp = (4f * mix).roundToInt()
+
+    // 走马灯只在"播放页完全展开、静止"时跑：播放条那条窄带里不滚，拖动的过程中也不滚
+    val pageOpen by remember {
+        derivedStateOf { PlayerPage.progress >= 0.999f }
+    }
+    // 换歌（或播放页重新展开）时从头再滚一遍
+    val marqueeKey = song?.id ?: -1L
 
     Box(
         Modifier.layout { measurable, c ->
@@ -801,7 +862,7 @@ private fun MorphTitle(
             }
         }
     ) {
-        Box(Modifier.fillMaxSize().graphicsLayer { alpha = sheetAlpha }.clipToBounds(), contentAlignment = Alignment.CenterStart) {
+        Box(Modifier.fillMaxSize().clipToBounds(), contentAlignment = Alignment.CenterStart) {
             Column(
                 Modifier
                     .fillMaxWidth()
@@ -810,21 +871,21 @@ private fun MorphTitle(
                         translationX = if (PlayerPage.progress > 0.02f) 0f else dragPx
                     }
             ) {
-                Text(
-                    song?.title ?: stringResource(R.string.not_playing),
+                MarqueeOnceText(
+                    text = song?.title ?: stringResource(R.string.not_playing),
                     color = titleColor,
-                    fontWeight = weight,
                     fontSize = titleSp.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    fontWeight = weight,
+                    active = pageOpen,
+                    restartKey = marqueeKey,
                 )
                 if (gapDp > 0) Spacer(Modifier.height(gapDp.dp))
-                Text(
-                    song?.artist ?: "—",
+                MarqueeOnceText(
+                    text = song?.artist ?: "—",
                     color = artistColor,
                     fontSize = artistSp.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
+                    active = pageOpen,
+                    restartKey = marqueeKey,
                 )
             }
             // 方向提示：和手指同向移动，但走得更快，拖到切歌阈值时正好停在文本区中间
@@ -850,6 +911,115 @@ private fun MorphTitle(
                     translationX = SWIPE_HINT_LEAD * d - hintW * SWIPE_HINT_START
                     alpha = if (hintOn && d > 0f && PlayerPage.progress < 0.02f)
                         (abs(d) / (hintW * 0.12f)).coerceIn(0f, 1f) else 0f
+                }
+            )
+        }
+    }
+}
+
+/** 走马灯的句间距 */
+private val MarqueeGap = 48.dp
+/** 走马灯速度（按参考录屏反解，约 48dp/s：一句长标题滚完十几秒，不晃眼） */
+private val MarqueeSpeedPerSec = 48.dp
+
+/**
+ * 单行文本"滚一遍就停"的走马灯（v1.5.72）。
+ *
+ * 参考录屏（Salt Player）里的行为：标题超出可视宽度时从原位向左平移，滚过"一整句 + 一点间距"后停下，
+ * 停在初始位置不再动；没超宽就还是普通单行（超宽时省略号，和以前一样）。
+ * 这里摆两块同内容的文本，位移量正好等于"一整句 + 间距"——滚完那一刻第二块正好落在第一块的起点上，
+ * 画面与初始态完全一致，所以收尾把位移归零看不出跳变。
+ *
+ * 宽度全部来自**真实排版结果**，不另建测量样式：静置那行用省略号排版，`hasVisualOverflow` 就是
+ * "超没超宽"；开滚之后第一块按无约束排版，`onTextLayout` 报回来的就是整句的精确宽度。
+ * 字体族 / 字距 / 行高都和真正画出来的那行一致，落点才刚好压在"第二块的正起点"上。
+ */
+@Composable
+private fun MarqueeOnceText(
+    text: String,
+    color: Color,
+    fontSize: TextUnit,
+    fontWeight: FontWeight? = null,
+    /** 只有播放页完全展开、静止时才滚（播放条那条窄带里不滚） */
+    active: Boolean,
+    /** 变化时从头再滚一遍（换歌 / 重新展开播放页） */
+    restartKey: Any?,
+) {
+    val density = LocalDensity.current
+    var fullWidth by remember(text) { mutableFloatStateOf(0f) }
+    var overflow by remember(text) { mutableStateOf(false) }
+    val scrolling = active && overflow
+    val offset = remember(text) { Animatable(0f) }
+    // 滚到半路被收起/被换页时不瞬移归位：这期间仍用同一个双文本 Row 画，位移在 160ms 内滑回原位。
+    // 否则那一下标题会突然跳回起点（v1.5.72 补）。
+    var keepRow by remember(text) { mutableStateOf(false) }
+    val gapPx = with(density) { MarqueeGap.toPx() }
+
+    LaunchedEffect(restartKey, scrolling, fullWidth) {
+        if (!scrolling) {
+            if (offset.value != 0f) {
+                keepRow = true
+                offset.animateTo(0f, tween(160))
+            }
+            keepRow = false
+            offset.snapTo(0f)
+            return@LaunchedEffect
+        }
+        if (fullWidth <= 0f) {
+            offset.snapTo(0f)
+            return@LaunchedEffect
+        }
+        keepRow = true
+        offset.snapTo(0f)
+        val distance = fullWidth + gapPx
+        val speedPx = with(density) { MarqueeSpeedPerSec.toPx() }.coerceAtLeast(1f)
+        val durationMs = ((distance / speedPx) * 1000f).toInt().coerceAtLeast(800)
+        offset.animateTo(-distance, tween(durationMs, easing = LinearEasing))
+        // 位移量 = 一整句 + 间距，与 0 位置画面完全等价，归零不会看到跳
+        offset.snapTo(0f)
+        keepRow = false
+    }
+
+    Box(Modifier.fillMaxWidth().clipToBounds()) {
+        if (scrolling || keepRow) {
+            Row(
+                Modifier
+                    .wrapContentWidth(Alignment.Start, unbounded = true)
+                    .graphicsLayer { translationX = offset.value }
+            ) {
+                Text(
+                    text,
+                    color = color,
+                    fontSize = fontSize,
+                    fontWeight = fontWeight,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Visible,
+                    onTextLayout = { fullWidth = it.size.width.toFloat() }
+                )
+                Spacer(Modifier.width(MarqueeGap))
+                Text(
+                    text,
+                    color = color,
+                    fontSize = fontSize,
+                    fontWeight = fontWeight,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Visible
+                )
+            }
+        } else {
+            Text(
+                text,
+                color = color,
+                fontSize = fontSize,
+                fontWeight = fontWeight,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                onTextLayout = { r ->
+                    // 只判"超没超宽"。这句排版在 morph 过程里每帧都在变，回写宽度会变成
+                    // 每帧一次重组（v1.5.72 掉帧的一个来源），精确宽度交给下面滚动分支的无约束排版。
+                    overflow = r.hasVisualOverflow
                 }
             )
         }
