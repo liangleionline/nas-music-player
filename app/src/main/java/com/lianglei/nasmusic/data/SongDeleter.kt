@@ -125,6 +125,8 @@ object SongDeleter {
         }
         // 4) 歌词缓存
         runCatching { deleteLyricsCache(ctx, song) }
+        // 5) 标记曲库需要重拉一次（下次切后台才真正去 NAS 拉，平时切后台不拉）
+        runCatching { LibraryAutoRefresh.markLibraryDirty() }
     }
 
     /** 内嵌歌词 + 在线歌词的磁盘缓存一起删（文件名规则和播放页/匹配器保持一致） */

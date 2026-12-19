@@ -22,6 +22,8 @@ import kotlinx.coroutines.launch
  * [running] / [loaded] / [total] 同时给"删除被拦住"的进度对话框用（实时显示 xxx/xxx 首）。
  */
 object LibraryAutoRefresh {
+    private const val KEY_DIRTY = "library_dirty"
+
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     /** 是否正在全量拉取 */
@@ -42,6 +44,35 @@ object LibraryAutoRefresh {
     /** 是否由"切后台"触发（决定完成时要不要记一笔给回前台提示） */
     @Volatile private var triggeredByBackground = false
 
+    /**
+     * v1.5.75：曲库"脏标记"。
+     *
+     * 用户要求：**只有刚删过歌**的那一次切后台才全量重拉，平时切后台不要每次都拉。
+     * 删歌成功时 [markLibraryDirty]，后台刷新成功后清掉；用 SharedPreferences 存，
+     * 进程被杀也不丢（不然删完直接划掉 App，就再也不会自动更新曲库了）。
+     */
+    @Volatile private var dirtyCache = false
+    private var prefs: android.content.SharedPreferences? = null
+
+    fun init(ctx: Context) {
+        prefs = ctx.applicationContext.getSharedPreferences("library_refresh", Context.MODE_PRIVATE)
+        dirtyCache = prefs?.getBoolean(KEY_DIRTY, false) ?: false
+    }
+
+    /** 删歌成功后调用：标记"曲库需要重新拉一次" */
+    fun markLibraryDirty() {
+        dirtyCache = true
+        runCatching { prefs?.edit()?.putBoolean(KEY_DIRTY, true)?.apply() }
+    }
+
+    private fun isLibraryDirty(): Boolean =
+        dirtyCache || (prefs?.getBoolean(KEY_DIRTY, false) ?: false)
+
+    private fun clearLibraryDirty() {
+        dirtyCache = false
+        runCatching { prefs?.edit()?.remove(KEY_DIRTY)?.apply() }
+    }
+
     fun isRunning(): Boolean = running.value
 
     /** App 进入后台（所有 Activity 都 stop 了） */
@@ -49,6 +80,8 @@ object LibraryAutoRefresh {
         if (SourceManager.current.value != MusicSource.FEINIU) return
         if (!SourceManager.fnConnected.value) return
         if (running.value) return
+        // 没删过歌就不拉：每次切后台都整库重拉太费流量/电量
+        if (!isLibraryDirty()) return
         triggeredByBackground = true
         finishedInBackground = false
         start()
@@ -98,6 +131,8 @@ object LibraryAutoRefresh {
             } finally {
                 running.value = false
                 job = null
+                // 拉成功说明曲库是最新的，脏标记清掉：下次切后台不用再拉
+                if (ok) clearLibraryDirty()
                 if (triggeredByBackground) {
                     triggeredByBackground = false
                     finishedInBackground = ok

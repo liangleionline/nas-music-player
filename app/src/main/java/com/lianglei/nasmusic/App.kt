@@ -29,6 +29,7 @@ class App : Application(), ImageLoaderFactory {
         com.lianglei.nasmusic.data.LyricOffsetPrefs.init(this)
         com.lianglei.nasmusic.player.CacheManager.init(this)
         com.lianglei.nasmusic.data.NasAccountStore.init(this)
+        com.lianglei.nasmusic.data.LibraryAutoRefresh.init(this)
         PlayerManager.init(this)
         // v1.5.74：前后台切换 → 后台静默全量重拉 NAS 曲库（删歌后曲库要跟上），
         // 回前台按"拉完没有"给 toast。用 Activity 计数而不是 lifecycle-process 依赖，
