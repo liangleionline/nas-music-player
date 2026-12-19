@@ -36,6 +36,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
@@ -72,6 +73,11 @@ import coil.compose.rememberAsyncImagePainter
 import androidx.compose.foundation.Image
 import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.ShaderBrush
+import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.annotation.RequiresApi
+import android.graphics.RuntimeShader
+import android.os.Build
 import coil.imageLoader
 import coil.request.ImageRequest
 import com.lianglei.nasmusic.data.Song
@@ -473,6 +479,10 @@ fun PlayerScreen(
     // 在线歌词自动匹配开关（设置页可关，默认开）；开关变化时重新加载当前歌曲歌词
     val autoMatchEnabled by LyricMatchPrefs.enabled.collectAsState()
     LaunchedEffect(song?.id, autoMatchEnabled) {
+        // v1.5.73：morph 展开动画进行中先不启动歌词三源加载。歌词解析结果一回来
+        // 就要整块重组+重排歌词面板，冷开时这一下正好压在动画上；等动画播完
+        // （约 480ms）再开始，歌词晚半秒上屏，换动画完整。页面已展开时切歌不延迟。
+        if (morphMode && openProgress() < 0.98f) delay(480)
         val currentSong = song
         if (currentSong == null) {
             LyricsDebugLog.d("EFFECT", "song=null，清空歌词并返回")
@@ -807,18 +817,22 @@ fun PlayerScreen(
     // key 同时含 coverModel 与 song?.id：无封面歌曲（本地 albumId=0 / NAS coverId 为空）的
     // coverModel 可能是同一兜底 URL → key 不变会永远不重跑；加入 song id 保证每首歌独立提色
     val palette by produceState<List<Color>>(initialValue = emptyList(), coverModel, song?.id) {
+        // v1.5.73：同歌词——调色板一回来就触发底色/烟雾 400ms 颜色动画和整页重组，
+        // 展开动画期间先等一等，动画播完再提色（底色先用默认深灰，观感无差）。
+        if (morphMode && openProgress() < 0.98f) delay(480)
         value = withContext(kotlinx.coroutines.Dispatchers.IO) {
             paletteOfCover(bgLoader, ctx, coverModel, song)
         }
     }
-    val coverBase = palette.firstOrNull()?.let { darkenToLuminance(it, 0.5f) } ?: Color(0xFF2A2A2E)
+    val coverBase = palette.firstOrNull()?.let { darkenToLuminance(it, 0.36f) } ?: Color(0xFF2A2A2E)
     // v1.5.3 切歌不跳：底色与烟雾配色做 400ms 过渡。
     // 原来 palette 一到就直接换色（外加封面重新加载），整页像"跳"了一下；平滑过渡后切歌只看到滤镜渐变。
     val animatedBase by animateColorAsState(coverBase, tween(400), label = "playerBase")
     val smokePalette = listOf(
-        animateColorAsState(palette.getOrNull(0) ?: Color(0xFF6A6A6E), tween(400), label = "smoke0").value,
-        animateColorAsState(palette.getOrNull(1) ?: Color(0xFF9A7A4B), tween(400), label = "smoke1").value,
-        animateColorAsState(palette.getOrNull(2) ?: Color(0xFF5E7A6A), tween(400), label = "smoke2").value
+        animateColorAsState(palette.getOrNull(0) ?: Color(0xFF6A6A6E), tween(900), label = "smoke0").value,
+        animateColorAsState(palette.getOrNull(1) ?: Color(0xFF9A7A4B), tween(900), label = "smoke1").value,
+        animateColorAsState(palette.getOrNull(2) ?: Color(0xFF5E7A6A), tween(900), label = "smoke2").value,
+        animateColorAsState(palette.getOrNull(3) ?: Color(0xFF4A5A7A), tween(900), label = "smoke3").value
     )
 
     // 根容器拦截已上移到 HomeRoot 浮层（条件拦截：显示时拦截、隐藏时不拦截），
@@ -2038,17 +2052,17 @@ fun dominantColors(bmp: Bitmap, k: Int = 5): List<Color> {
         }
     }
     val order = (0 until k).sortedByDescending { wsum[it] }
-    val picked = ArrayList<Int>(3)
+    val picked = ArrayList<Int>(4)
     for (ci in order) {
-        if (picked.size >= 3) break
+        if (picked.size >= 4) break
         val hue = hsvOf(centers[ci])[0]
         val separated = picked.all {
             val d = kotlin.math.abs(hue - hsvOf(centers[it])[0])
-            minOf(d, 360f - d) >= 26f
+            minOf(d, 360f - d) >= 22f
         }
         if (separated) picked.add(ci)
     }
-    for (ci in order) { if (picked.size >= 3) break; if (ci !in picked) picked.add(ci) }
+    for (ci in order) { if (picked.size >= 4) break; if (ci !in picked) picked.add(ci) }
     return picked.map { ci ->
         val hsv = hsvOf(centers[ci])
         // 饱和度先增强 1.6 倍、再保证不低于 0.42：淡彩封面也能看出色相，而不是一律灰
@@ -2089,108 +2103,247 @@ fun fallbackColors(song: Song?): List<Color> {
 }
 
 /**
- * 播放页背景（烟雾渐变 + 中央柔光 + 垂直暗化遮罩，单层 Canvas）：
- * 关键性能设计——Canvas 内容（渐变/光晕/遮罩）完全静态，只随重组重绘一次；
- * phase 驱动的"流动感"只通过 graphicsLayer 的 rotationZ/scale 合成变换实现
- * （GPU 对整层做纹理变换，不逐像素重绘渐变着色器）→ TV 盒子弱 GPU 不掉帧。
- * 全屏绘制层从原来的"底色 + 烟雾 + 遮罩"3 层合并为 1 层（消除 overdraw）。
- * 渐变放大 1.18 倍 + 旋转 ±8° 摆动 + 缓慢呼吸，边缘永不露底。
- * phase 由真实帧时间差值驱动（帧率无关），running=false 时暂停（播放页隐藏零消耗）。
+ * 播放页背景：封面主色墨水烟雾（v1.5.73-smoke2 重写，smoke1 备份在 backup-smoke1/，
+ * 更早的 cold3 在 backup-cold3/）。
+ *
+ * smoke1 是 8 团径向渐变各占一块漂移——颜色是一团推着一团走，不是小磊要的
+ * "不同颜色墨水混在一起流动、你中有我我中有你"。smoke2 改用 AGSL 着色器
+ * （Android 13+）做三层域扭曲（domain warping）噪声：坐标先被一层噪声场
+ * 扭曲、再被第二层扭曲，四个主色各自绑一个流动场按权重归一化混合，
+ * 于是每种颜色的边界都被卷进其他颜色里面，交界处拉出墨丝，整片像墨水
+ * 在水里慢慢扩散翻涌；浓度（density）也随场变化，稀薄处透出压暗的底色，
+ * 像烟雾有浓有淡。切歌时调色板本身有 900ms 过渡，整片墨色跟着漫过去。
+ *
+ * 性能：Canvas 只占父容器 50% 尺寸再用 graphicsLayer 放大回全屏，
+ * 着色像素只有全屏 1/4，放大正好把墨丝柔化；phase 只在绘制阶段被读，
+ * 30fps 推进只重绘这一层。Android 12 及以下没有 RuntimeShader，
+ * 回退到 smoke1 的烟雾团画法（BlobBackdrop），不至于没背景。
  */
+// 烟雾团参数（旧系统回退用）：中心x, 中心y（屏占比）, 轨道半径x, 轨道半径y,
+// 角速度x, 角速度y, 相位, 半径（相对长边）, 基础浓度。8 团两两共用一个主色。
+private val SMOKE_BLOBS = listOf(
+    floatArrayOf(0.18f, 0.16f, 0.16f, 0.10f, 0.071f, 0.053f, 0.0f, 0.62f, 0.62f),
+    floatArrayOf(0.84f, 0.12f, 0.13f, 0.12f, 0.059f, 0.083f, 1.7f, 0.55f, 0.55f),
+    floatArrayOf(0.76f, 0.44f, 0.17f, 0.09f, 0.047f, 0.067f, 3.1f, 0.66f, 0.58f),
+    floatArrayOf(0.20f, 0.50f, 0.12f, 0.13f, 0.089f, 0.061f, 4.4f, 0.52f, 0.52f),
+    floatArrayOf(0.52f, 0.74f, 0.18f, 0.08f, 0.055f, 0.079f, 2.3f, 0.68f, 0.60f),
+    floatArrayOf(0.90f, 0.84f, 0.11f, 0.10f, 0.077f, 0.049f, 5.2f, 0.54f, 0.54f),
+    floatArrayOf(0.10f, 0.88f, 0.14f, 0.09f, 0.063f, 0.091f, 0.9f, 0.58f, 0.56f),
+    floatArrayOf(0.46f, 0.30f, 0.15f, 0.11f, 0.051f, 0.073f, 3.8f, 0.60f, 0.50f),
+)
+
+// 墨水烟雾着色器：三层域扭曲 fbm + 四色权重混合。time 单位秒，流速在着色器内放慢。
+private const val INK_SMOKE_SHADER = """
+uniform float2 resolution;
+uniform float time;
+uniform float4 color0;
+uniform float4 color1;
+uniform float4 color2;
+uniform float4 color3;
+uniform float4 baseColor;
+
+float hash(float2 p) {
+    float3 p3 = fract(float3(p.xyx) * 0.1031);
+    p3 += dot(p3, p3.yzx + 33.33);
+    return fract((p3.x + p3.y) * p3.z);
+}
+
+float noise(float2 p) {
+    float2 i = floor(p);
+    float2 f = fract(p);
+    float2 u = f * f * (3.0 - 2.0 * f);
+    float a = hash(i);
+    float b = hash(i + float2(1.0, 0.0));
+    float c = hash(i + float2(0.0, 1.0));
+    float d = hash(i + float2(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+float fbm(float2 p) {
+    float v = 0.0;
+    float amp = 0.5;
+    for (int i = 0; i < 4; i++) {
+        v += amp * noise(p);
+        p = float2(1.6 * p.x + 1.2 * p.y, -1.2 * p.x + 1.6 * p.y);
+        amp *= 0.5;
+    }
+    return v;
+}
+
+// 每个主色的出场权重：场值越高越浓，pow 拉开差距让颜色有主有次又互不盖死
+float weight(float field) {
+    float w = smoothstep(0.18, 0.82, field);
+    return 0.06 + pow(w, 2.2);
+}
+
+half4 main(float2 fragCoord) {
+    float2 p = fragCoord / resolution.y * 2.2;
+    float tt = time * 0.035;
+    // 第一层扭曲场 q、第二层 r：坐标被噪声反复揉过，色块边界才会被卷成墨丝
+    float2 q = float2(
+        fbm(p + tt * float2(0.9, 0.6)),
+        fbm(p + float2(5.2, 1.3) + tt * float2(-0.7, 0.8)));
+    float2 r = float2(
+        fbm(p + 2.6 * q + float2(1.7, 9.2) + tt * float2(0.5, -0.4)),
+        fbm(p + 2.6 * q + float2(8.3, 2.8) + tt * float2(-0.4, -0.6)));
+    float f = fbm(p + 2.8 * r);
+    // 四个主色各绑一个场、权重归一化混合：你中有我，而不是一团盖一团
+    float w0 = weight(f);
+    float w1 = weight(r.x);
+    float w2 = weight(r.y);
+    float w3 = weight(q.x);
+    float3 col = (color0.rgb * w0 + color1.rgb * w1 + color2.rgb * w2 + color3.rgb * w3)
+        / (w0 + w1 + w2 + w3);
+    // 细节层：明暗起伏 + 脊线墨丝
+    float detail = fbm(p * 2.8 + 3.2 * r - tt * float2(0.6, 0.3));
+    float wisp = 1.0 - abs(2.0 * detail - 1.0);
+    col *= 0.68 + 0.42 * detail + 0.18 * pow(wisp, 3.0);
+    // 互补色混合会互相抵消发灰，轻微提饱和把颜色找回来
+    float luma = dot(col, float3(0.299, 0.587, 0.114));
+    col = mix(float3(luma), col, 1.18);
+    // 浓度随场变化：稀薄处透出压暗底色，像烟雾有浓有淡
+    float density = 0.42 + 0.58 * smoothstep(0.12, 0.72, f * 0.55 + detail * 0.6);
+    col = mix(baseColor.rgb, col, density);
+    return half4(half3(col), 1.0);
+}
+"""
+
 @Composable
 fun SmokeBackdrop(palette: List<Color>, running: Boolean, centerFill: Color = Color(0xFF2A2A2E)) {
+    // phase = 累计秒数。只在 Canvas 绘制里读，推进它只重绘背景层。
     val phase = remember { Animatable(0f) }
     LaunchedEffect(running) {
-        // 正式版（v1.4.82 恢复）：30fps 帧循环。诊断结论（v1.4.79）：卡顿与动画无关，
-        // 根因是 Compose 浮层每帧重合成 → 已改用独立 Activity 系统窗口动画。
-        // 帧循环只驱动 graphicsLayer 合成变换（rotationZ/scale），Canvas 内容不重绘。
         if (!running) return@LaunchedEffect
         var last = withFrameNanos { it }
         var frame = 0
         while (true) {
             val now = withFrameNanos { it }
-            val dt = (now - last).toFloat() / 1e9f   // 秒（帧差，float 精确）
+            val dt = (now - last).toFloat() / 1e9f
             last = now
             frame++
-            // 30fps 推进 phase：phase 只驱动 graphicsLayer 变换（合成阶段），Canvas 内容零重绘
+            // 30fps 推进：墨水流动极慢，30fps 与 60fps 肉眼无差，着色成本减半
             if (frame % 2 == 0) {
-                phase.snapTo((phase.value + dt * 0.12f) % 1000f)
+                phase.snapTo((phase.value + dt) % 100000f)
             }
         }
     }
-    Canvas(
-        Modifier.fillMaxSize().graphicsLayer {
-            // 合成变换：±8° 缓慢摆动 + 1.18 倍放大呼吸（放大保证旋转不露角）
-            rotationZ = sin(phase.value * 0.012f) * 8f
-            val s = 1.18f + sin(phase.value * 0.006f) * 0.04f
-            scaleX = s
-            scaleY = s
-        }
-    ) {
-        val cw = size.width
-        val ch = size.height
-        // 调色板：封面主色统一提亮到最低亮度 0.42（保留色相），任何封面都不会产生暗色
-        val cs = if (palette.isEmpty())
-            listOf(Color(0xFF6A6A6E), Color(0xFF9A7A4B), Color(0xFF5E7A6A))
-        else palette.take(3).map { lightenIfDark(it, 0.42f) }
-        // 3 主色线性插值 → 13 个平滑停靠点（首尾同色无缝循环，c0→c1→c2→c0）：
-        // 每段颜色差更小、过渡更细，配合大幅放大的渐变跨度 → 彩条（banding）弱化
-        val cols = ArrayList<Color>(13)
-        for (i in 0 until 13) {
-            val pos = i / 12f * 3f
-            val seg = (pos.toInt()).coerceIn(0, 2)   // i=12 → pos=3.0 → seg 钳制到 2，收尾回到 cs[0]（首尾同色闭环）
-            val k = pos - seg
-            val s2 = (seg + 1) % 3
-            val c0 = cs[seg]
-            val c1 = cs[s2]
-            cols.add(
-                Color(
-                    c0.red + (c1.red - c0.red) * k,
-                    c0.green + (c1.green - c0.green) * k,
-                    c0.blue + (c1.blue - c0.blue) * k
-                ).copy(alpha = 0.55f)
-            )
-        }
-        // 全屏线性渐变：跨度大幅放大（±1.6 倍对角线）→ 同一色带覆盖范围远大于屏幕，
-        // 屏幕只截取渐变的极小一段，颜色随位置变化极缓，肉眼看不到色阶断层（方向静态，
-        // 流动感由整层旋转摆动承担）
-        val R = maxOf(cw, ch) * 1.6f
-        drawRect(
-            brush = Brush.linearGradient(
-                colors = cols,
-                start = Offset(cw * 0.5f - R, ch * 0.5f - R),
-                end = Offset(cw * 0.5f + R, ch * 0.5f + R)
-            ),
-            size = size
-        )
-        // 中央柔和光晕：亮色低 alpha，给中央一点封面色氛围（恒亮于底色，非实心非暗色）
-        val centerCol = lightenIfDark(centerFill, 0.52f)
-        drawCircle(
-            brush = Brush.radialGradient(
-                listOf(
-                    centerCol.copy(alpha = 0.25f),
-                    centerCol.copy(alpha = 0.10f),
-                    centerCol.copy(alpha = 0f)
-                ),
-                center = Offset(cw * 0.5f, ch * 0.5f),
-                radius = cw * 0.55f
-            ),
-            radius = cw * 0.55f,
-            center = Offset(cw * 0.5f, ch * 0.5f)
-        )
-        // 垂直暗化遮罩（原独立 Box 层，合并到同一 Canvas 消除 overdraw）：顶部/底部压暗，
-        // 保证白字可读
-        drawRect(
-            brush = Brush.verticalGradient(
-                listOf(
-                    Color.Black.copy(alpha = 0.32f),
-                    Color.Black.copy(alpha = 0.10f),
-                    Color.Black.copy(alpha = 0.38f)
-                )
-            ),
-            size = size
-        )
+    val fallback = listOf(Color(0xFF6A6A6E), Color(0xFF9A7A4B), Color(0xFF5E7A6A), Color(0xFF4A5A7A))
+    val cs = (0 until 4).map { i ->
+        lightenIfDark(palette.getOrNull(i) ?: fallback[i], 0.40f)
     }
+    val base = darkenToLuminance(centerFill, 0.20f)
+    if (Build.VERSION.SDK_INT >= 33) {
+        InkBackdrop(phase, cs, base)
+    } else {
+        BlobBackdrop(phase, cs, base)
+    }
+}
+
+/** Android 13+：AGSL 墨水烟雾。着色器编译失败（极少数驱动问题）时回退烟雾团。 */
+@RequiresApi(33)
+@Composable
+private fun InkBackdrop(phase: Animatable<Float, AnimationVector1D>, cs: List<Color>, base: Color) {
+    val shader = remember {
+        try {
+            RuntimeShader(INK_SMOKE_SHADER)
+        } catch (e: Exception) {
+            null
+        }
+    }
+    if (shader == null) {
+        BlobBackdrop(phase, cs, base)
+        return
+    }
+    Box(Modifier.fillMaxSize().clipToBounds()) {
+        Canvas(
+            Modifier.fillMaxSize(0.5f).graphicsLayer {
+                scaleX = 2f
+                scaleY = 2f
+                transformOrigin = TransformOrigin(0f, 0f)
+            }
+        ) {
+            shader.setFloatUniform("resolution", size.width, size.height)
+            shader.setFloatUniform("time", phase.value)
+            for (i in 0 until 4) {
+                shader.setFloatUniform("color$i", cs[i].red, cs[i].green, cs[i].blue, 1f)
+            }
+            shader.setFloatUniform("baseColor", base.red, base.green, base.blue, 1f)
+            drawRect(brush = ShaderBrush(shader), size = size)
+            drawSmokeOverlays()
+        }
+    }
+}
+
+/** Android 12 及以下回退：smoke1 的 8 团径向渐变烟雾（Screen 混合、漂移呼吸）。 */
+@Composable
+private fun BlobBackdrop(phase: Animatable<Float, AnimationVector1D>, cs: List<Color>, base: Color) {
+    Box(Modifier.fillMaxSize().clipToBounds()) {
+        Canvas(
+            Modifier.fillMaxSize(0.35f).graphicsLayer {
+                scaleX = 1f / 0.35f
+                scaleY = 1f / 0.35f
+                transformOrigin = TransformOrigin(0f, 0f)
+            }
+        ) {
+            val t = phase.value
+            val cw = size.width
+            val ch = size.height
+            val longSide = maxOf(cw, ch)
+            // 底：主色压暗的深色，烟雾在它上面发光
+            drawRect(base, size = size)
+            for (i in SMOKE_BLOBS.indices) {
+                val b = SMOKE_BLOBS[i]
+                val cx = (b[0] + sin(t * b[4] + b[6]) * b[2]) * cw
+                val cy = (b[1] + cos(t * b[5] + b[6] * 1.3f) * b[3]) * ch
+                val breathe = 0.5f + 0.5f * sin(t * 0.11f + b[6] * 2.1f)
+                val radius = b[7] * longSide * (0.88f + 0.24f * breathe)
+                val alpha = b[8] * (0.78f + 0.38f * breathe)
+                val mixK = 0.5f + 0.5f * sin(t * 0.063f + b[6] * 1.7f)
+                val col = lerp(cs[i % 4], cs[(i + 1) % 4], mixK)
+                drawCircle(
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            col.copy(alpha = alpha),
+                            col.copy(alpha = alpha * 0.55f),
+                            col.copy(alpha = alpha * 0.18f),
+                            col.copy(alpha = 0f)
+                        ),
+                        center = Offset(cx, cy),
+                        radius = radius
+                    ),
+                    radius = radius,
+                    center = Offset(cx, cy),
+                    blendMode = BlendMode.Screen
+                )
+            }
+            drawSmokeOverlays()
+        }
+    }
+}
+
+/** 四周暗角 + 上下暗化：让墨色聚在画面中部、保证白字可读（两种画法共用）。 */
+private fun DrawScope.drawSmokeOverlays() {
+    val cw = size.width
+    val ch = size.height
+    val longSide = maxOf(cw, ch)
+    drawRect(
+        brush = Brush.radialGradient(
+            colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.28f)),
+            center = Offset(cw * 0.5f, ch * 0.46f),
+            radius = longSide * 0.72f
+        ),
+        size = size
+    )
+    drawRect(
+        brush = Brush.verticalGradient(
+            listOf(
+                Color.Black.copy(alpha = 0.30f),
+                Color.Black.copy(alpha = 0.06f),
+                Color.Black.copy(alpha = 0.36f)
+            )
+        ),
+        size = size
+    )
 }
 
 /** 压暗到指定最大亮度（0~1），保证白字可读；分量钳制 [0,1] 防止浮点/放大越界 */
@@ -2218,18 +2371,14 @@ private fun lightenIfDark(c: Color, minLum: Float): Color {
     )
 }
 
-// ── 歌曲信息底部弹窗（v1.4.65 交互定稿）──
-// v1.5.72：面板弹出时长按行程放大 —— 一段式直接弹到内容高度，行程从 45% 屏高变成内容高度，
-// 用固定 420ms 会更快；这里保持和原来两段合计同样的速度感。
-private fun sheetEntranceMs(target: Float, halfH: Float): Float =
-    (420f * (target / halfH).coerceAtLeast(1f)).coerceIn(420f, 780f)
+// ── 歌曲信息底部弹窗（v1.4.65 交互定稿，v1.5.73-cold3 重写动画）──
 
 /**
- * v1.5.72：按"单帧最多认 40ms"推进的面板动画（和 PlayerPageOverlay 里的展开动画同一套思路）。
+ * 按"单帧最多认 40ms"推进的面板动画（和 PlayerPageOverlay 里的展开动画同一套思路）。
  *
  * 系统的 animateTo 按 withFrameNanos 的真实时间戳推进：主线程被卡住 200~300ms 时，
- * 恢复的那一帧会把整段行程一次跳完 —— 录屏量到的 -194,-14,-44,-54 px 就是这种抖动。
- * 这里把单帧步进封顶 40ms：卡住的那一帧只当 40ms 用，动画略拉长，但每一段位移都出得来。
+ * 恢复的那一帧会把整段行程一次跳完。这里把单帧步进封顶 40ms：卡住的那一帧
+ * 只当 40ms 用，动画略拉长，但每一段位移都出得来。
  */
 private suspend fun animateSheetTo(
     anim: Animatable<Float, AnimationVector1D>,
@@ -2257,118 +2406,137 @@ private suspend fun animateSheetTo(
 // 不再使用 material3 ModalBottomSheet（其窗口层返回键处理不可外部定制，已弃用）。
 // 自实现面板：直接在页面组合内绘制（无独立窗口），返回键必然到达 Activity 的
 // OnBackPressedDispatcher，一次返回即收起。
-// 交互：一段式弹出到内容自然高度（"文字到哪弹到哪"）→ 手指上下拖动面板高度跟手（顶边跟手、底边固定）；
-// 往下拖过屏高 1/8 松手直接整块收起（一段收回），没拖够就回到内容高度；
-// 返回键/遮罩点击一次平滑收起（动画到 0 后移除）。
+// 交互：一段式弹出到内容自然高度 → 手指上下拖动跟手；往下拖过屏高 1/8 松手
+// 整块收起，没拖够回到内容高度；返回键/遮罩点击一次平滑收起（动画到 0 后移除）。
+//
+// v1.5.73-cold3 修三件事（旧实现残留的二段式痕迹）：
+// 1) 偶尔只展开一段：旧版目标高度取"隐藏测量副本"量到的内容高，而 info 是
+//    异步加载的——量的时候 info 还没到，量到的是"加载中"那一小块，目标被
+//    钳到半屏 45%，面板就停在半屏。现在首帧就用 Song 自带字段拼一份占位
+//    信息（行数与最终一致），内容高度从第一帧起就是最终高度，一次弹到底。
+// 2) 掉帧：旧版把整块内容组合两份（本体 + alpha=0 的隐藏测量副本），info
+//    到达时两份一起重组、面板 height() 跟着变、动画中途整块重新排版。
+//    现在只组合一份，高度由面板自己的 onSizeChanged 回报，动画全程只有
+//    graphicsLayer 位移 + 遮罩 alpha，不重组、不重排。
+// 3) 慢 + 背景突变暗：旧版时长按行程放大到 420~780ms，且遮罩 alpha 公式
+//    在 sheetH=0 时就是 0.30——点下去背景先"啪"地暗一截。现在入场固定
+//    320ms、收起 240ms，遮罩 alpha 与面板展开比例严格同步（0 → 0.45）。
 @Composable
 internal fun TrackInfoSheet(song: Song, ctx: android.content.Context, onDismiss: () -> Unit) {
     var info by remember { mutableStateOf<com.lianglei.nasmusic.data.TrackInfo?>(null) }
     LaunchedEffect(song.id) {
         info = com.lianglei.nasmusic.data.trackInfoOf(song, ctx)
     }
+    // 占位信息：字段几乎都已在 Song 里（飞牛端拉取时解析好），与最终 info
+    // 只差本地文件的比特率/采样率/完整目录。行数一致 → 高度一致，info 到达
+    // 时只是换几个字，不改变面板高度。
+    val placeholder = remember(song.id) {
+        val isNas = song.data.startsWith("http://") || song.data.startsWith("https://")
+        com.lianglei.nasmusic.data.TrackInfo(
+            title = song.title,
+            artist = song.artist,
+            album = song.album,
+            source = if (isNas) "飞牛NAS" else "本地",
+            playCount = com.lianglei.nasmusic.data.StatsStore.playCount(song.id),
+            durationMs = song.duration,
+            bitrateBps = song.bitrate,
+            sampleRateHz = song.sampleRate,
+            fileSizeBytes = song.fileSize,
+            format = song.format,
+            directory = song.folder,
+        )
+    }
     var dismissing by remember { mutableStateOf(false) }
-    var contentH by remember { mutableFloatStateOf(0f) } // 内容自然高度 px（隐藏测量副本回报）
-    val sheetH = remember { Animatable(0f) }
+    var panelH by remember { mutableFloatStateOf(0f) } // 面板自然高度 px（自身 onSizeChanged 回报）
+    val panelHState = rememberUpdatedState(panelH)
+    val sheetH = remember { Animatable(0f) }           // 当前露出高度 px，0 = 全收起
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
-    // v1.5.72：往下拖过屏高 1/8 松手就整块收起（不再是"全屏→半屏→关"两段收）
+    var sheetJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    // 往下拖过屏高 1/8 松手就整块收起
     val closeFraction = 0.125f
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val screenH = constraints.maxHeight.toFloat()
-        val halfH = 0.45f * screenH
-        val fullH = if (contentH > 1f) contentH.coerceIn(halfH, screenH) else screenH
-        // 一段式弹出 0 → 内容自然高度（v1.5.72）。
-        // 之前是"先弹到半屏 45% 停住，上滑再吸到内容高度"：两段动画之间要改一次 expanded 状态
-        // 触发整块面板重组，实测"半屏→全屏"这段逐帧位移是 -194,-14,-44,-54 的抖动。
-        // 现在一次弹到底，全程只有图层位移，时长按行程线性放大（速度感与原来两段合计一致）。
-        // v1.5.72：先等内容高度量出来再起步——面板里 TrackInfoContent 组合两份（本体 + 隐藏测量副本）
-        // 加十几行文字排版，这段开销发生在面板还停在屏下（看不见）的时候，动画跑起来时排版已经就绪。
-        LaunchedEffect(Unit) {
-            var frames = 0
-            while (contentH <= 1f && frames < 20) {
-                withFrameNanos { }
-                frames++
+
+        // 所有面板动画走同一个 Job：新动画先取消旧的，入场/收起/回弹不会打架
+        fun animateSheet(target: Float, ms: Float, onDone: (() -> Unit)? = null) {
+            sheetJob?.cancel()
+            sheetJob = scope.launch {
+                animateSheetTo(sheetH, target, ms)
+                onDone?.invoke()
             }
-            withFrameNanos { }   // 再多让一帧画完
-            val target = if (contentH > 1f) contentH.coerceIn(halfH, screenH) else screenH
-            sheetH.snapTo(0f)
-            animateSheetTo(sheetH, target, sheetEntranceMs(target, halfH))
         }
-        // 收起动画到 0 后移除。v1.5.72：不再用 LaunchedEffect(sheetH.value) 盯着动画值——
-        // 那等于在组合里读动画状态，收放全程每帧重组一次整块面板（BoxWithConstraints + 十几行文字），
-        // 也是"更多面板弹起/收起掉帧"的一个来源。现在滑到 0 之后自己回调。
         fun dismiss() {
             if (!dismissing) {
                 dismissing = true
-                // v1.5.72：面板改由 MorphPlayerHost 在封面之后画（盖住封面），
-                // 所以不能在这儿先把 sheetOpen 置 false —— 那等于把正在下滑的面板当场拆掉。
-                // 收起结束再通过 onDismiss() 交回状态；封面全程不淡出，不存在"回落空窗"。
-                val start = sheetH.value
-                scope.launch {
-                    // 一段式全高起步时行程更长，时长按行程放大，保持同样的观感速度
-                    val ms = (260f * (start / halfH).coerceAtLeast(1f)).coerceAtMost(420f)
-                    animateSheetTo(sheetH, 0f, ms)
-                    onDismiss()
+                // 面板由 MorphPlayerHost 在封面之后画（盖住封面），不能先把
+                // sheetOpen 置 false——那等于把正在下滑的面板当场拆掉。
+                // 收起结束再通过 onDismiss() 交回状态。
+                val ratio = (sheetH.value / panelHState.value.coerceAtLeast(1f)).coerceIn(0f, 1f)
+                animateSheet(0f, (240f * ratio).coerceIn(120f, 240f)) { onDismiss() }
+            }
+        }
+        // 入场：面板量到高度的下一帧就起步，一次弹到内容高度。
+        // 若 info 到达让高度微调（长目录换行之类），弹完再补一小段跟上，
+        // 不停在半截。
+        LaunchedEffect(Unit) {
+            while (panelHState.value <= 1f) withFrameNanos { }
+            animateSheet(panelHState.value, 320f) {
+                if (!dismissing &&
+                    kotlin.math.abs(sheetH.value - panelHState.value) > 2f
+                ) {
+                    animateSheet(panelHState.value, 180f)
                 }
             }
         }
         // 返回键：一次返回直接平滑收起关闭
         BackHandler { dismiss() }
         Box(Modifier.fillMaxSize()) {
-            // 隐藏测量副本：无高度约束 wrap 内容，回报内容自然高度（与面板同宽同 padding）
-            Box(Modifier.fillMaxSize().alpha(0f)) {
-                Column(
-                    Modifier.fillMaxWidth()
-                        .padding(start = 24.dp, end = 24.dp, top = 14.dp, bottom = 32.dp)
-                        .onSizeChanged { contentH = it.height.toFloat() }
-                ) {
-                    TrackInfoContent(info)
-                }
-            }
-            // 遮罩：点击一次直接收起
+            // 遮罩：alpha 与展开比例同步，从 0 渐到 0.45；点击一次直接收起
             Box(
                 Modifier.fillMaxSize()
                     .graphicsLayer {
-                        val ratio = (sheetH.value / halfH).coerceIn(0f, 1f)
-                        alpha = if (dismissing) ratio * 0.45f else (0.30f + 0.15f * ratio).coerceIn(0f, 0.5f)
+                        val ratio = (sheetH.value / panelHState.value.coerceAtLeast(1f))
+                            .coerceIn(0f, 1f)
+                        alpha = 0.45f * ratio
                     }
                     .background(Color.Black)
                     .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { dismiss() }
             )
-            // 面板：顶边跟手、底边固定
-            // v1.5.72：高度**固定**成最终高度，弹起 / 跟手 / 收起只改合成位移（translationY）。
-            // 之前是逐帧改 height()，等于每帧把整块面板（十几行文字）重新测量排版一遍，
-            // 录屏逐帧量出来是 9,8,94,193,97,56,131,136 px 的抖动——"更多"面板弹起看着掉帧。
-            // 现在排版只做一次，动画全程只有图层位移，和展开播放页那套合成动画是一个量级的开销。
+            // 面板：高度 = 内容自然高度，弹起/跟手/收起只改合成位移（translationY），
+            // 排版只做一次。量到高度之前先停在屏下（translationY=screenH），不闪。
             Surface(
                 Modifier.align(Alignment.BottomCenter)
                     .fillMaxWidth()
-                    .height(with(density) { fullH.toDp() })
-                    .graphicsLayer { translationY = fullH - sheetH.value }
+                    .heightIn(max = with(density) { (screenH * 0.92f).toDp() })
+                    .onSizeChanged {
+                        val h = it.height.toFloat()
+                        if (kotlin.math.abs(h - panelH) > 1f) panelH = h
+                    }
+                    .graphicsLayer {
+                        translationY = if (panelH > 1f) panelH - sheetH.value else screenH
+                    }
                     .clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp))
-                    .pointerInput(contentH, screenH) {
+                    .pointerInput(screenH) {
                         var dragStart = 0f
                         detectVerticalDragGestures(
-                            onDragStart = { dragStart = sheetH.value },
+                            onDragStart = {
+                                sheetJob?.cancel()
+                                dragStart = sheetH.value
+                            },
                             onVerticalDrag = { _, dy ->
-                                val target = (sheetH.value - dy).coerceIn(0f, fullH)
+                                val target = (sheetH.value - dy)
+                                    .coerceIn(0f, panelHState.value.coerceAtLeast(1f))
                                 scope.launch { sheetH.snapTo(target) }
                             },
                             onDragEnd = {
-                                scope.launch {
-                                    if (dismissing) return@launch
-                                    val down = dragStart - sheetH.value   // 手指净往下挪了多少 px
-                                    when {
-                                        // v1.5.72：往下拖过屏高 1/8 松手 —— 不管当前是什么高度，
-                                        // 都直接整块收起（以前是全屏先吸回半屏，还要再拖一次才关）
-                                        down >= screenH * closeFraction -> dismiss()
-                                        // 面板本来就是一段式全高，没拖够就回到内容高度
-                                        else -> animateSheetTo(sheetH, fullH, 240f)
-                                    }
-                                }
+                                if (dismissing) return@detectVerticalDragGestures
+                                val down = dragStart - sheetH.value // 手指净往下挪了多少 px
+                                if (down >= screenH * closeFraction) dismiss()
+                                else animateSheet(panelHState.value, 200f)
                             },
                             onDragCancel = {
-                                scope.launch { animateSheetTo(sheetH, fullH, 240f) }
+                                if (!dismissing) animateSheet(panelHState.value, 200f)
                             }
                         )
                     },
@@ -2376,16 +2544,16 @@ internal fun TrackInfoSheet(song: Song, ctx: android.content.Context, onDismiss:
                 shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)
             ) {
                 Column(Modifier.fillMaxWidth().padding(start = 24.dp, end = 24.dp, top = 14.dp, bottom = 32.dp)) {
-                    TrackInfoContent(info)
+                    TrackInfoContent(info ?: placeholder)
                 }
             }
         }
     }
 }
 
-/** 弹窗内容（面板与隐藏测量副本共用，保证两者高度一致）；需在 ColumnScope 内调用（内容用了 align） */
+/** 弹窗内容；需在 ColumnScope 内调用（内容用了 align） */
 @Composable
-private fun ColumnScope.TrackInfoContent(it: com.lianglei.nasmusic.data.TrackInfo?) {
+private fun ColumnScope.TrackInfoContent(it: com.lianglei.nasmusic.data.TrackInfo) {
     // 拖拽把手
     Box(
         Modifier.align(Alignment.CenterHorizontally)
@@ -2396,25 +2564,20 @@ private fun ColumnScope.TrackInfoContent(it: com.lianglei.nasmusic.data.TrackInf
     Spacer(Modifier.height(18.dp))
     Text(stringResource(R.string.track_info_title), color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold)
     Spacer(Modifier.height(8.dp))
-    if (it == null) {
-        Box(Modifier.fillMaxWidth().padding(vertical = 40.dp), contentAlignment = Alignment.Center) {
-            Text(stringResource(R.string.loading), color = Color.White.copy(alpha = 0.6f))
-        }
-    } else {
-        TrackInfoRow(stringResource(R.string.info_label_title), it.title)
-        TrackInfoRow(stringResource(R.string.info_label_artist), it.artist)
-        TrackInfoRow(stringResource(R.string.info_label_album), it.album)
-        TrackInfoRow(stringResource(R.string.info_label_source), it.source)
-        TrackInfoRow(stringResource(R.string.info_label_playcount), it.playCount.toString())
-        TrackInfoRow(stringResource(R.string.info_label_duration), it.durationText)
-        TrackInfoRow(stringResource(R.string.info_label_bitrate), it.bitrateText)
-        TrackInfoRow(stringResource(R.string.info_label_samplerate), it.sampleRateText)
-        TrackInfoRow(stringResource(R.string.info_label_size), it.sizeText)
-        TrackInfoRow(stringResource(R.string.info_label_format), it.formatText)
-        TrackInfoRow(stringResource(R.string.info_label_dir), it.directory.ifEmpty { "—" })
-    }
+    TrackInfoRow(stringResource(R.string.info_label_title), it.title)
+    TrackInfoRow(stringResource(R.string.info_label_artist), it.artist)
+    TrackInfoRow(stringResource(R.string.info_label_album), it.album)
+    TrackInfoRow(stringResource(R.string.info_label_source), it.source)
+    TrackInfoRow(stringResource(R.string.info_label_playcount), it.playCount.toString())
+    TrackInfoRow(stringResource(R.string.info_label_duration), it.durationText)
+    TrackInfoRow(stringResource(R.string.info_label_bitrate), it.bitrateText)
+    TrackInfoRow(stringResource(R.string.info_label_samplerate), it.sampleRateText)
+    TrackInfoRow(stringResource(R.string.info_label_size), it.sizeText)
+    TrackInfoRow(stringResource(R.string.info_label_format), it.formatText)
+    TrackInfoRow(stringResource(R.string.info_label_dir), it.directory.ifEmpty { "—" })
 }
 
+// v1.5.73-cold3：TrackInfoRow 的定义在改写 TrackInfoContent 时被一起删掉了，补回来（原来那一版）
 @Composable
 private fun TrackInfoRow(label: String, value: String) {
     Row(

@@ -86,7 +86,7 @@ fun QueueScreen(onClose: () -> Unit = {}) {
                         .padding(horizontal = 20.dp, vertical = 2.dp)
                         .clip(RoundedCornerShape(12.dp))
                         .background(if (selected) Color.White.copy(alpha = 0.15f) else Color.Transparent)
-                        .clickable { PlayerManager.playQueue(queue, i) }
+                        .clickable { PlayerManager.playQueue(queue, i, deferApplyMs = 0L) }
                         .padding(horizontal = 12.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {

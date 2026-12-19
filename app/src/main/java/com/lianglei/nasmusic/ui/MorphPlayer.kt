@@ -169,6 +169,20 @@ internal fun MorphPlayerHost() {
     val scope = rememberCoroutineScope()
     LaunchedEffect(scope) { PlayerPage.attach(scope) }
 
+    // v1.5.73：冷启动空闲预热。播放页第一次组合（PlayerScreen 两千多行 + 歌词/调色板/
+    // 烟雾背景的首帧）是冷开点歌时动效被吃掉的主因——之前只能在点击之后等它画完，
+    // 等的那几百毫秒用户看到的就是"点了没反应，然后啪一下到位"。
+    // 现在 App 打开约 1.5s 后（首页首帧和曲库恢复都过去了）趁空闲先把播放页
+    // 在播放条高度下组合+画一帧并保留 30s：类加载、文本排版缓存、封面解码、
+    // 歌词与调色板的首轮计算都提前做完，用户点第一首歌时只剩切歌本身的增量工作。
+    // 进度始终为 0、背景 alpha 为 0，预热期间画面上什么都看不到。
+    LaunchedEffect(Unit) {
+        delay(1500)
+        if (PlayerPage.progress == 0f && !PlayerPage.visible) {
+            PlayerPage.prewarm(holdMs = 30_000L)
+        }
+    }
+
     val queue by PlayerManager.queue.collectAsStateWithLifecycle()
     val currentIndex by PlayerManager.currentIndex.collectAsStateWithLifecycle()
     val isPlaying by PlayerManager.isPlaying.collectAsStateWithLifecycle()
@@ -286,9 +300,13 @@ internal fun MorphPlayerHost() {
     val ctx = LocalContext.current
     val activity = ctx as? Activity
     // 播放页是深色底：它可见时状态栏图标必须是白的（首页白天主题是深色图标）
-    LaunchedEffect(PlayerPage.visible) {
+    // v1.5.73：状态栏图标颜色只认"页面真的露出来了"（progress>0.02），不再认 visible——
+    // visible 现在会在冷启动预热时提前为真（进度还是 0），按旧逻辑首页状态栏图标
+    // 会被提前刷成白色，在浅色首页上几乎看不见。
+    val pageRevealed by remember { derivedStateOf { PlayerPage.progress > 0.02f } }
+    LaunchedEffect(pageRevealed) {
         val w = activity?.window ?: return@LaunchedEffect
-        WindowInsetsControllerCompat(w, w.decorView).isAppearanceLightStatusBars = !PlayerPage.visible
+        WindowInsetsControllerCompat(w, w.decorView).isAppearanceLightStatusBars = !pageRevealed
     }
     DisposableEffect(Unit) {
         onDispose {
@@ -516,8 +534,11 @@ internal fun MorphPlayerHost() {
                 // 那几帧同样会把 300ms 的 tween 吃掉；这个钩子落在绘制阶段，是最晚也最准的时机。
                 Box(
                     Modifier.fillMaxSize().drawWithContent {
-                        if (!PlayerPage.pageDrawn) PlayerPage.pageDrawn = true
                         drawContent()
+                        // v1.5.73：先画完内容再回报。以前在 drawContent 之前就置位，
+                        // 等动画的那边一看到 pageDrawn 就起步，首帧绘制的后半截
+                        // （封面/烟雾的图层记录）正好压在动画第一帧上。
+                        if (!PlayerPage.pageDrawn) PlayerPage.pageDrawn = true
                     }
                 ) {
                     PlayerScreen(
@@ -660,6 +681,18 @@ private fun MorphCover(
         }
         if (key.isEmpty()) {
             previous = null; shown = null; shownKey = ""; return@LaunchedEffect
+        }
+        // v1.5.73-cold2：展开动画进行中、或上一张封面还没淡完就又换歌（快速连点）时
+        // 直接切到最新封面，不再把中间那首垫在下面演一遍交叉溶解——
+        // 否则快速切到第三首时，封面会从第一首、第二首依次闪过去。
+        val snap = fade.value < 0.99f ||
+                (PlayerPage.progress > 0.005f && PlayerPage.progress < 0.98f)
+        if (snap) {
+            previous = null
+            shown = song
+            shownKey = key
+            fade.snapTo(1f)
+            return@LaunchedEffect
         }
         previous = shown
         shown = song

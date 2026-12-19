@@ -217,7 +217,9 @@ internal object PlayerPage {
     /** 录屏反解的软着陆曲线：controlX1=0.14 Y1=1.0 X2=0.30 Y2=1.0 */
     private val OPEN_EASING = CubicBezierEasing(0.14f, 1f, 0.30f, 1f)
     /** v1.5.72：时间轴动画的单帧步进封顶（ms），超过它的长帧只按这个值推进，见 [animateClamped] */
-    private const val FRAME_STEP_CAP_MS = 40f
+    // v1.5.73：40 -> 32。冷开时每一帧都可能很长，封顶越小、长帧被切成的段数越多，
+    // 位移越不容易被两三帧吃完；60fps(16.7ms) 不受影响，30fps(33ms) 只慢一点点。
+    private const val FRAME_STEP_CAP_MS = 32f
 
     internal fun attach(s: kotlinx.coroutines.CoroutineScope) {
         scope = s
@@ -238,7 +240,9 @@ internal object PlayerPage {
         // 至少还留得下一段看得见的位移，而不是一帧到位。
         val cold = !pageDrawn
         visible = true
-        openAfterSettle(if (cold) TAP_OPEN_MS + 90f else TAP_OPEN_MS.toFloat())
+        // v1.5.73：冷开时长再放宽到 480ms。冷开那几帧必然掉帧，时长给足，
+        // 就算掉掉一半帧，剩下的位移也足够看清是"展开"而不是"闪现"。
+        openAfterSettle(if (cold) TAP_OPEN_MS + 180f else TAP_OPEN_MS.toFloat())
     }
 
     /**
@@ -262,12 +266,16 @@ internal object PlayerPage {
         idleJob?.cancel()
         idleJob = null
         job = sc.launch {
-            // 等这一页真的画出来（最多 30 帧兜底）
-            var frames = 0
-            while (!pageDrawn && frames < 30) {
-                withFrameNanos { }
-                frames++
+            // 等这一页真的画出来。v1.5.73：兜底从"30 帧"改成"600ms"——
+            // 冷开时单帧可能长达一两百毫秒，按帧数等会把点击后的静止拖到好几秒；
+            // 画出来之后再多让两帧，把首帧绘制的尾巴（封面上传、烟雾渐变）也让过去，
+            // 动画起步时主线程才是真的空的。
+            val waitStart = withFrameNanos { it }
+            while (!pageDrawn && withFrameNanos { it } - waitStart < 600_000_000L) {
+                // withFrameNanos 本身就是等下一帧
             }
+            withFrameNanos { }
+            withFrameNanos { }
             if (progress != 0f) applyProgress(0f)
             animateClamped(progress, 1f, durationMs, TAP_OPEN_EASING) { applyProgress(it) }
             if (progress != 1f) applyProgress(1f)
@@ -314,14 +322,18 @@ internal object PlayerPage {
 
     // ---------------- 手指拖动 ----------------
 
-    /** 手指按下：先把页面组合出来（进度仍是 0，看不见），后面拖动/点开就不用等首帧 */
-    fun prewarm() {
+    /**
+     * 手指按下：先把页面组合出来（进度仍是 0，看不见），后面拖动/点开就不用等首帧。
+     * [holdMs] 是组合好之后保留多久再释放：手指按下默认 1.5s；
+     * v1.5.73 冷启动空闲预热传 30s，覆盖"打开 App 后点第一首歌"这个最常见的冷开场景。
+     */
+    fun prewarm(holdMs: Long = 1500L) {
         idleJob?.cancel()
         idleJob = null
         if (!visible) visible = true
-        // 只是按下没拖也没点（比如横向滑走切歌）→ 1.5s 后释放，不让它一直空跑
+        // 只是按下没拖也没点（比如横向滑走切歌）→ holdMs 后释放，不让它一直空跑
         idleJob = scope?.launch {
-            delay(1500)
+            delay(holdMs)
             if (progress <= 0.001f && scaleMix == 0f) visible = false
         }
     }
