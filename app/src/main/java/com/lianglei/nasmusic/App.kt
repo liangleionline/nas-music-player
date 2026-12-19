@@ -1,6 +1,7 @@
 package com.lianglei.nasmusic
 
 import android.app.Application
+import android.app.Application.ActivityLifecycleCallbacks
 import coil.ImageLoader
 import coil.ImageLoaderFactory
 import coil.disk.DiskCache
@@ -27,7 +28,29 @@ class App : Application(), ImageLoaderFactory {
         com.lianglei.nasmusic.data.LyricMatchPrefs.init(this)
         com.lianglei.nasmusic.data.LyricOffsetPrefs.init(this)
         com.lianglei.nasmusic.player.CacheManager.init(this)
+        com.lianglei.nasmusic.data.NasAccountStore.init(this)
         PlayerManager.init(this)
+        // v1.5.74：前后台切换 → 后台静默全量重拉 NAS 曲库（删歌后曲库要跟上），
+        // 回前台按"拉完没有"给 toast。用 Activity 计数而不是 lifecycle-process 依赖，
+        // 不新增依赖（项目里没引 androidx.lifecycle:lifecycle-process）。
+        registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
+            private var started = 0
+            override fun onActivityStarted(activity: android.app.Activity) {
+                started++
+                if (started == 1) com.lianglei.nasmusic.data.LibraryAutoRefresh.onAppForeground(this@App)
+            }
+
+            override fun onActivityStopped(activity: android.app.Activity) {
+                started = (started - 1).coerceAtLeast(0)
+                if (started == 0) com.lianglei.nasmusic.data.LibraryAutoRefresh.onAppBackground()
+            }
+
+            override fun onActivityCreated(activity: android.app.Activity, savedInstanceState: android.os.Bundle?) {}
+            override fun onActivityResumed(activity: android.app.Activity) {}
+            override fun onActivityPaused(activity: android.app.Activity) {}
+            override fun onActivitySaveInstanceState(activity: android.app.Activity, outState: android.os.Bundle) {}
+            override fun onActivityDestroyed(activity: android.app.Activity) {}
+        })
         // v1.5.26：在进程启动时就建立播放服务连接（幂等）。旧实现只在 MainActivity.onStart
         // 里建，进程被系统回收后重新打开 App 若只恢复了栈顶的播放页（PlayerActivity），
         // 就没有任何页面连得上服务 → 播放页没有队列、整屏只剩背景，退回主页才恢复。

@@ -2545,6 +2545,8 @@ internal fun TrackInfoSheet(song: Song, ctx: android.content.Context, onDismiss:
             ) {
                 Column(Modifier.fillMaxWidth().padding(start = 24.dp, end = 24.dp, top = 14.dp, bottom = 32.dp)) {
                     TrackInfoContent(info ?: placeholder)
+                    // v1.5.74：面板最下方红底白字【永久删除】（NAS 进回收站 / 本地删文件）
+                    SongDeleteSection(song = song, ctx = ctx, onDeleted = { dismiss() })
                 }
             }
         }

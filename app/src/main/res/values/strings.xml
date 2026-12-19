@@ -216,4 +216,30 @@
     <!-- 迷你播放条滑动切歌（v1.5.60） -->
     <string name="mini_swipe_next">下一首</string>
     <string name="mini_swipe_prev">上一首</string>
+
+    <!-- 永久删除（v1.5.74） -->
+    <string name="delete_song_btn">永久删除</string>
+    <string name="delete_song_hint">删除后文件进入 NAS 回收站，本机曲库同步移除</string>
+    <string name="delete_confirm_title">永久删除这首歌？</string>
+    <string name="delete_confirm_nas">将把《%1$s》从 NAS 删除并放进回收站（可在 NAS 回收站找回），同时从本机曲库和播放列表里移除。</string>
+    <string name="delete_confirm_local">将从本机删除文件《%1$s》，删除后无法恢复。</string>
+    <string name="delete_nas_login_title">登录飞牛 NAS 账号</string>
+    <string name="delete_nas_login_msg">飞牛音乐的账号密码和 NAS 系统账号是两套。删除文件需要 NAS 账号（管理员，或对音乐目录有写权限的账号）。账号仅保存在本机，用于以后一键删除。</string>
+    <string name="delete_nas_user">NAS 账号</string>
+    <string name="delete_nas_pwd">密码</string>
+    <string name="delete_twofa_title">两步验证</string>
+    <string name="delete_twofa_msg">该 NAS 账号开启了两步验证，请输入验证器里的 6 位动态验证码。</string>
+    <string name="delete_twofa_code">6 位验证码</string>
+    <string name="delete_verify">验证</string>
+    <string name="delete_busy">正在删除…</string>
+    <string name="delete_failed_title">删除失败</string>
+    <string name="delete_success_nas">已将歌曲置于回收站</string>
+    <string name="delete_success_local">已删除本地文件</string>
+    <string name="delete_canceled">已取消删除</string>
+    <string name="delete_no_path">没能在 NAS 上定位到这首歌的文件路径（服务端曲库里已找不到它）。请到「媒体库」页点「从服务器重新加载」，刷新曲库后再试。</string>
+    <string name="delete_login_required">当前登录账号连不上飞牛系统：飞牛音乐的账号不是 NAS 系统账号，删除文件需要登录 NAS 账号。</string>
+    <string name="refresh_busy_title">正在全量更新歌曲</string>
+    <string name="refresh_busy_text">请稍后再操作，当前已更新 %1$d/%2$d 首歌曲。</string>
+    <string name="refresh_busy_wait">更新中…</string>
+    <string name="close">关闭</string>
 </resources>

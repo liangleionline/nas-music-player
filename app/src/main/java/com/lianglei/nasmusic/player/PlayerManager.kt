@@ -499,6 +499,47 @@ object PlayerManager {
         _queue.value = newList
     }
 
+    /**
+     * v1.5.74：把某首歌从播放队列里彻底摘掉（歌曲被永久删除后调用）。
+     * - 队列里可能出现多次，全部移除；
+     * - 待下发的队列任务先作废，否则延迟任务会把已删除的歌重新灌回控制器；
+     * - 队列变空时停在"无播放"状态，并落一次存档（存档里不再含这首歌）。
+     */
+    fun removeSongFromQueue(songId: Long) {
+        queueToken++
+        pendingApplyJob?.cancel()
+        pendingApplyJob = null
+        pendingApplyIndex = -1
+        val c = controller
+        var q = _queue.value.toMutableList()
+        if (q.none { it.id == songId }) {
+            // 队列里没有也要清存档：上次存档可能还留着它
+            return
+        }
+        var removed = false
+        var i = q.indexOfFirst { it.id == songId }
+        while (i >= 0) {
+            runCatching { c?.removeMediaItem(i) }
+            if (i in q.indices) q.removeAt(i)
+            removed = true
+            i = q.indexOfFirst { it.id == songId }
+        }
+        if (!removed) return
+        _queue.value = q
+        if (q.isEmpty()) {
+            _currentIndex.value = -1
+            runCatching { c?.stop() }
+            prefs?.let { p ->
+                scope.launch(Dispatchers.IO) {
+                    runCatching { p.edit().remove("queueIds").remove("index").remove("position").commit() }
+                }
+            }
+        } else {
+            _currentIndex.value = (c?.currentMediaItemIndex ?: 0).coerceIn(0, q.size - 1)
+            saveState()
+        }
+    }
+
     fun clearQueue() {
         // v1.5.73-cold2：待下发的队列一并作废，别清空后又被延迟任务复活
         queueToken++
