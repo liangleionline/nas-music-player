@@ -80,6 +80,9 @@ class FnOsClient private constructor(
     var admin: Boolean = false
         private set
 
+    /** 主动关闭时不再把 EOF 记成"连接失败"（日志会误导） */
+    @Volatile private var closedByUs = false
+
     /** 打开连接并拿到 RSA 公钥。返回 null 表示成功，否则是给用户看的原因。 */
     fun connect(): String? {
         if (wsUrl.isEmpty()) return "没有可用的 NAS 地址"
@@ -99,7 +102,8 @@ class FnOsClient private constructor(
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 // 连不上多数是端口没开放/不在同一网段/反向代理只透了 /music
                 openError = t.message?.take(120) ?: t.javaClass.simpleName
-                log("WebSocket 失败：${t.javaClass.simpleName}: ${t.message}")
+                if (closedByUs) log("连接已按流程关闭")
+                else log("WebSocket 失败：${t.javaClass.simpleName}: ${t.message}")
                 openLatch.countDown()
             }
 
@@ -181,61 +185,161 @@ class FnOsClient private constructor(
     /**
      * 删除一个文件（[absPath] 必须是 NAS 上的绝对路径，形如 /vol1/1000/Resources/Media/Music/x.mp3）。
      * 一律进回收站（moveToTrashbin=true）：用户点错还能救回来。
+     *
+     * 注意 fnOS 的 file.rm 是**异步任务**：受理时只回一条
+     * `{"sysNotify":"taskInfo","taskInfo":{"req":"file.rm","reqid":"…","taskId":"…"}}`，
+     * 真正的结果不会以 result 形式回来。所以这里受理成功后用 file.ls 核对父目录里
+     * 这首歌还在不在，拿它当唯一判据（12 秒内消失=成功）。
      */
     fun removeToTrash(absPath: String): DeleteOutcome {
         val key = hmacKey ?: return DeleteOutcome.Failed(0, "登录状态已失效，请重新登录 NAS 账号")
         val path = absPath.trim().trimStart('/')
         if (path.isEmpty()) return DeleteOutcome.Failed(0, "这首歌没有可用的 NAS 文件路径")
-        val (first, unknown) = rmOnce(key, path, withDetails = true)
-        if (!unknown) return first
-        // 服务端回了看不懂的结果：去掉 details 再试一次（有的版本不接受 details 字段）
-        log("file.rm 结果无法识别，去掉 details 重试一次")
-        return rmOnce(key, path, withDetails = false).first
-    }
+        val dir = path.substringBeforeLast('/', "")
+        val name = path.substringAfterLast('/')
 
-    /** 发一次 file.rm；第二个返回值表示"服务端回了看不懂的东西"（可换参数重试） */
-    private fun rmOnce(
-        key: ByteArray,
-        path: String,
-        withDetails: Boolean
-    ): Pair<DeleteOutcome, Boolean> {
         val reqid = newReqId()
         val payload = JSONObject().apply {
             put("req", "file.rm")
             put("reqid", reqid)
             put("files", JSONArray().put(path))
             put("moveToTrashbin", true)
-            if (withDetails) {
-                put("details", JSONObject().apply {
-                    put("name", path.substringAfterLast('/'))
-                    put("count", 1)
-                })
+            put("details", JSONObject().apply {
+                put("name", name)
+                put("count", 1)
+            })
+        }
+        if (!sendSigned(key, payload.toString())) return DeleteOutcome.Failed(0, "连接已断开，请重试")
+        log("发 → file.rm files=[$path] moveToTrashbin=true reqid=$reqid")
+
+        // ① 等受理：同步 result，或 sysNotify=taskInfo 的任务号
+        var taskId: String? = null
+        val ackDeadline = System.currentTimeMillis() + 15_000
+        while (System.currentTimeMillis() < ackDeadline) {
+            val frame = pollFrame(ackDeadline - System.currentTimeMillis()) ?: break
+            val info = frame.optJSONObject("taskInfo")
+            val infoReqid = info?.optString("reqid", "") ?: ""
+            val echoReqid = frame.optString("reqid", "")
+            val mine = infoReqid == reqid || echoReqid == reqid
+            if (!mine && (infoReqid.isNotEmpty() || echoReqid.isNotEmpty())) {
+                log("忽略与本次删除无关的帧：${redact(frame.toString())}")
+                continue
             }
+            val result = frame.optString("result", "")
+            val errno = frame.optInt("errno", 0)
+            val msg = frame.optString("msg", "").ifEmpty { frame.optString("errmsg", "") }
+            if (result == "fail" || errno != 0) {
+                log("file.rm 直接失败：result=$result errno=$errno msg=$msg")
+                return DeleteOutcome.Failed(errno, humanError(errno, msg))
+            }
+            if (result == "succ") {
+                log("file.rm 同步返回成功")
+                return DeleteOutcome.Success
+            }
+            if (mine && info != null) {
+                taskId = info.optString("taskId", "")
+                log("file.rm 已受理为后台任务 taskId=「$taskId」")
+                break
+            }
+            log("暂不认识的帧，继续等受理：${redact(frame.toString())}")
         }
-        if (!sendSigned(key, payload.toString())) {
-            return DeleteOutcome.Failed(0, "连接已断开，请重试") to false
+        if (taskId.isNullOrEmpty()) {
+            log("15 秒内没拿到删除任务号")
+            return DeleteOutcome.Failed(0, "NAS 没有确认这次删除请求（15 秒超时），详见日志")
         }
-        log("发 → file.rm files=[$path] moveToTrashbin=true details=$withDetails reqid=$reqid")
-        // 只认自己 reqid 的响应（服务端不回声 reqid 的帧也接受），别把别的推送/迟到响应当结果
-        val resp = await(reqid, 20_000)
-            ?: return DeleteOutcome.Failed(0, "删除请求超时（NAS 没有响应）") to false
-        log("file.rm 响应对上 reqid=${resp.optString("reqid", "(无)")}")
-        val result = resp.optString("result", "")
-        val errno = resp.optInt("errno", 0)
-        val msg = resp.optString("msg", "").ifEmpty { resp.optString("errmsg", "") }
-        log("file.rm 结果：result=$result errno=$errno msg=$msg")
-        return when {
-            result == "succ" -> DeleteOutcome.Success to false
-            errno != 0 || msg.isNotEmpty() -> DeleteOutcome.Failed(errno, humanError(errno, msg)) to false
-            // 连 errno/msg 都没有：多半是 req 被拒或回了别的形状，把原报文带出来方便定位
-            else -> DeleteOutcome.Failed(
+
+        // ② 核对：父目录里这个名字消失 = 删除成功
+        var checked = false
+        val verifyDeadline = System.currentTimeMillis() + 12_000
+        var lastNote = "未取到目录列表"
+        while (System.currentTimeMillis() < verifyDeadline) {
+            val ls = listDir(key, dir)
+            if (ls == null) {
+                lastNote = "file.ls 没有返回可用列表"
+                log("核对：$lastNote")
+            } else {
+                checked = true
+                val still = deepContainsString(ls, name)
+                log("核对：目录「$dir」里${if (still) "仍有" else "已没有"}「$name」")
+                if (!still) return DeleteOutcome.Success
+                lastNote = "文件仍在目录里"
+            }
+            runCatching { Thread.sleep(700) }
+        }
+        log("核对结束：checked=$checked lastNote=$lastNote")
+        return if (!checked) {
+            // 拿不到目录列表就无法断言失败：任务已受理，按成功处理，日志里留痕
+            log("无法核对，按任务已受理处理")
+            DeleteOutcome.Success
+        } else {
+            DeleteOutcome.Failed(
                 0,
-                "NAS 回了无法识别的删除结果（result=\"$result\"）：${redact(resp.toString()).take(200)}"
-            ) to true
+                "NAS 已受理删除任务，但 12 秒后这首歌仍在原目录（可能权限不足、文件被占用，或需要刷新）"
+            )
+        }
+    }
+
+    /** 列一个目录（file.ls 是同步接口）；拿不到可用结果返回 null */
+    private fun listDir(key: ByteArray, dir: String): JSONObject? {
+        val reqid = newReqId()
+        val payload = JSONObject().apply {
+            put("req", "file.ls")
+            put("reqid", reqid)
+            if (dir.isNotEmpty()) put("path", dir)
+        }
+        if (!sendSigned(key, payload.toString())) return null
+        val deadline = System.currentTimeMillis() + 10_000
+        while (System.currentTimeMillis() < deadline) {
+            val resp = pollFrame(deadline - System.currentTimeMillis()) ?: return null
+            if (resp.optString("sysNotify").isNotEmpty()) continue
+            val echo = resp.optString("reqid", "")
+            if (echo.isNotEmpty() && echo != reqid) continue
+            val result = resp.optString("result", "")
+            val errno = resp.optInt("errno", 0)
+            // 注意：file.ls 成功时**不带 result 字段**，直接回 {"files":[...],"uver":...,"reqid":...}
+            if (result == "fail" || errno != 0) {
+                log("file.ls 失败：result=$result errno=$errno")
+                return null
+            }
+            if (!resp.has("files")) {
+                log("file.ls 返回里没有 files 字段：${redact(resp.toString())}")
+                return null
+            }
+            return resp
+        }
+        return null
+    }
+
+    /** 递归找 JSON 里有没有这个字符串值（用来判断文件名还在不在目录列表里） */
+    private fun deepContainsString(node: Any?, target: String): Boolean {
+        if (target.isEmpty()) return true
+        return when (node) {
+            is JSONObject -> node.keys().asSequence().any { k ->
+                val v = node.opt(k)
+                if (v is String) v == target else deepContainsString(v, target)
+            }
+            is JSONArray -> (0 until node.length()).any { i -> deepContainsString(node.opt(i), target) }
+            is String -> node == target
+            else -> false
+        }
+    }
+
+    /** 取一条帧（跳过心跳 pong） */
+    private fun pollFrame(timeoutMs: Long): JSONObject? {
+        val deadline = System.currentTimeMillis() + timeoutMs
+        while (true) {
+            val remain = deadline - System.currentTimeMillis()
+            if (remain <= 0) return null
+            val msg = inbox.poll(remain, TimeUnit.MILLISECONDS) ?: return null
+            if (msg.isBlank()) continue
+            val obj = runCatching { JSONObject(msg) }.getOrNull() ?: continue
+            if (obj.optString("res") == "pong") continue
+            return obj
         }
     }
 
     override fun close() {
+        closedByUs = true
         runCatching { ws?.close(1000, null) }
         runCatching { http.dispatcher.executorService.shutdown() }
         ws = null
