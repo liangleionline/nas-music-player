@@ -94,6 +94,29 @@ internal object PlayerPage {
     var showQueue by mutableStateOf(false)
 
     /**
+     * v1.5.81：评论页展开状态。
+     *
+     * 从「更多」面板的「评论」行点进来，整屏盖在播放页上（和队列页一样是播放页内的浮层，
+     * 不是首页导航的目的地）——这样返回键回去的是正在放着的这首歌，而不是回到列表页。
+     */
+    var showComments by mutableStateOf(false)
+    /** 评论页对应的 QQ 音乐 songid（面板查评论数时已经拿到，直接带过来） */
+    internal var commentQqId by mutableStateOf("")
+    internal var commentSongTitle by mutableStateOf("")
+    internal var commentSongArtist by mutableStateOf("")
+
+    fun openComments(qqId: String, title: String, artist: String) {
+        commentQqId = qqId
+        commentSongTitle = title
+        commentSongArtist = artist
+        showComments = true
+    }
+
+    fun closeComments() {
+        showComments = false
+    }
+
+    /**
      * v1.5.72：播放页子树是否已经画过至少一帧（由 [com.lianglei.nasmusic.ui.MorphPlayerHost] 在绘制阶段回报）。
      *
      * 只在"排完版"上做同步是不够的：量到的是组合+排版之后、**首次绘制**还有一两百毫秒
@@ -315,6 +338,8 @@ internal object PlayerPage {
     /** 收起：缩回底部播放条（v1.5.72：走 CLOSE_SPEC 弹簧，和展开同一套软着陆观感） */
     fun close() {
         showQueue = false
+        // 评论页也一起退场，别让它留在缩小后的容器里
+        showComments = false
         // 面板跟着页面一起退场：它现在是画在封面之后的兄弟层，不收掉就会留在缩小的容器里
         sheetOpen = false
         animateTo(0f, CLOSE_SPEC)

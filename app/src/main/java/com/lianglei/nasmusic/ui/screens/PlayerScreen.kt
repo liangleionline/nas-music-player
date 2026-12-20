@@ -2430,10 +2430,21 @@ internal fun TrackInfoSheet(
     // v1.5.80：艺术家 / 专辑两行可点，点了跳到对应的艺术家页 / 专辑页
     onOpenArtist: ((String) -> Unit)? = null,
     onOpenAlbum: ((Long) -> Unit)? = null,
+    // v1.5.81：评论行可点，点进去是这首歌在 QQ 音乐的评论列表（参数是 songid）
+    onOpenComments: ((String) -> Unit)? = null,
 ) {
     var info by remember { mutableStateOf<com.lianglei.nasmusic.data.TrackInfo?>(null) }
     LaunchedEffect(song.id) {
         info = com.lianglei.nasmusic.data.trackInfoOf(song, ctx)
+    }
+    // v1.5.81：评论数——面板打开时才去 QQ 音乐查（同名同艺术家同专辑，没有就降级到
+    // 同名同艺术家，取评论最多的那首），查到就换成「xxx条评论」，查不到显示「—」。
+    // null = 还在查。查询本身有缓存，反复开关面板不会重复请求。
+    var commentResult by remember(song.id) {
+        mutableStateOf<com.lianglei.nasmusic.data.QQCommentResult?>(null)
+    }
+    LaunchedEffect(song.id) {
+        commentResult = com.lianglei.nasmusic.data.QQCommentCounter.count(song)
     }
     // 占位信息：字段几乎都已在 Song 里（飞牛端拉取时解析好），与最终 info
     // 只差本地文件的比特率/采样率/完整目录。行数一致 → 高度一致，info 到达
@@ -2597,9 +2608,27 @@ internal fun TrackInfoSheet(
                             .verticalScroll(infoScroll)
                             .padding(start = 24.dp, end = 24.dp, top = 8.dp)
                     ) {
+                        val commentHit = commentResult as? com.lianglei.nasmusic.data.QQCommentResult.Found
+                        val commentText = when (val comment = commentResult) {
+                            null -> stringResource(R.string.comment_count_loading)
+                            is com.lianglei.nasmusic.data.QQCommentResult.Found ->
+                                stringResource(R.string.comment_count_value, comment.count)
+                            com.lianglei.nasmusic.data.QQCommentResult.NotFound ->
+                                stringResource(R.string.comment_count_value, 0)
+                            com.lianglei.nasmusic.data.QQCommentResult.Failed ->
+                                stringResource(R.string.comment_count_unknown)
+                        }
+                        // 只有真查到歌、而且确实有评论时才可点（0 条点进去是空页面，没意义）
+                        val onCommentClick: (() -> Unit)? = if (
+                            onOpenComments != null && commentHit != null && commentHit.count > 0
+                        ) {
+                            { dismissThen { onOpenComments(commentHit.qqId) } }
+                        } else null
                         TrackInfoRows(
                             song = song,
                             it = info ?: placeholder,
+                            commentText = commentText,
+                            onOpenComments = onCommentClick,
                             onOpenArtist = if (onOpenArtist == null) null else { name ->
                                 dismissThen { onOpenArtist(name) }
                             },
@@ -2624,6 +2653,8 @@ internal fun TrackInfoSheet(
 private fun ColumnScope.TrackInfoRows(
     song: Song,
     it: com.lianglei.nasmusic.data.TrackInfo,
+    commentText: String = "",
+    onOpenComments: (() -> Unit)? = null,
     onOpenArtist: ((String) -> Unit)? = null,
     onOpenAlbum: ((Long) -> Unit)? = null,
 ) {
@@ -2648,6 +2679,9 @@ private fun ColumnScope.TrackInfoRows(
             { onOpenAlbum(song.albumId) }
         } else null
     )
+    // v1.5.81：专辑下方多一行「评论」，值是从 QQ 音乐查到的评论数。查到有评论时可点，
+    // 点进评论查看页；没查到 / 0 条就是纯文本行。
+    TrackInfoRow(stringResource(R.string.info_label_comment), commentText.ifEmpty { "—" }, onClick = onOpenComments)
     TrackInfoRow(stringResource(R.string.info_label_source), it.source)
     TrackInfoRow(stringResource(R.string.info_label_playcount), it.playCount.toString())
     TrackInfoRow(stringResource(R.string.info_label_duration), it.durationText)
