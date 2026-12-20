@@ -2,6 +2,7 @@ package com.lianglei.nasmusic.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import java.util.UUID
 
 /**
  * v1.5.74：删除歌曲要用的 **NAS 系统账号**（和飞牛音乐账号是两套）。
@@ -17,6 +18,7 @@ object NasAccountStore {
     private const val PREFS = "nas_system_account"
     private const val KEY_USER = "user"
     private const val KEY_PWD = "pwd"
+    private const val KEY_DEVICE_ID = "device_id"
 
     private var prefs: SharedPreferences? = null
 
@@ -54,4 +56,22 @@ object NasAccountStore {
 
     /** 登录框里预填的名字：优先 NAS 账号，其次本次音乐登录名，最后是曲库登录名 */
     fun prefillUser(): String = savedUser().ifEmpty { sessionMusicUser.ifEmpty { SourceManager.fnUsername } }
+
+    /**
+     * 本机固定设备号：服务端按它记住“信任本设备”。
+     * 只生成一次，之后一直用同一个，否则每次启动都是新设备、每次都要验证码。
+     */
+    @Synchronized
+    fun deviceId(): String {
+        val p = prefs ?: return fallbackDeviceId
+        val old = p.getString(KEY_DEVICE_ID, "") ?: ""
+        if (old.isNotEmpty()) return old
+        val fresh = UUID.randomUUID().toString().replace("-", "").take(16)
+        p.edit().putString(KEY_DEVICE_ID, fresh).apply()
+        return fresh
+    }
+
+    private val fallbackDeviceId: String by lazy {
+        UUID.randomUUID().toString().replace("-", "").take(16)
+    }
 }

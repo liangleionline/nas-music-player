@@ -52,20 +52,14 @@ object SongDeleter {
      * 查到后回填曲库缓存，后面再删别的歌就不用再查了。
      */
     suspend fun resolveNasPath(song: Song): String? {
-        DeleteLogger.log("path", "解析删除路径：id=${song.id} title=「${song.title}」artist=「${song.artist}」")
-        DeleteLogger.log("path", "缓存里的 nasPath=「${song.nasPath}」 data=「${song.data.take(120)}」")
         nasDeletePath(song)?.let {
-            DeleteLogger.log("path", "缓存路径可用 → $it")
             return it
         }
-        DeleteLogger.log("path", "缓存里没有合规绝对路径，现查 NAS 曲库…")
         val all = withContext(Dispatchers.IO) {
             runCatching { FnApi.fetchAllTracks() }.getOrNull()?.songs ?: return@withContext null
         } ?: run {
-            DeleteLogger.log("path", "现查曲库失败（网络或接口异常）")
             return null
         }
-        DeleteLogger.log("path", "现查曲库拿到 ${all.size} 首")
         val hit = all.firstOrNull { it.id == song.id }
             // 同 id 命中不了时按标签找，但要求"唯一命中"——重名歌曲多首时不猜，宁可不删
             ?: all.filter {
@@ -73,43 +67,33 @@ object SongDeleter {
             }.singleOrNull()
             ?: all.filter { it.title == song.title && it.artist == song.artist }.singleOrNull()
             ?: run {
-                DeleteLogger.log("path", "曲库里找不到唯一对应的歌曲（按 id / 标签都没命中）")
                 return null
             }
         val path = nasDeletePath(hit) ?: run {
-            DeleteLogger.log("path", "命中了 id=${hit.id}，但它的路径不合规：np=「${hit.nasPath}」 data=「${hit.data.take(120)}」")
             return null
         }
-        DeleteLogger.log("path", "命中 id=${hit.id} → $path")
         runCatching { SourceManager.updateNasPath(song.id, path) }
         return path
     }
 
     suspend fun openSession(): Pair<FnOsClient?, String?> = withContext(Dispatchers.IO) {
         val wsUrl = FnApi.systemWsUrl()
-        DeleteLogger.log("session", "systemWsUrl=「$wsUrl」")
         if (wsUrl.isEmpty()) {
-            DeleteLogger.log("session", "没有可用的 NAS 地址，放弃")
             return@withContext null to "当前没有可用的 NAS 地址"
         }
-        val client = FnOsClient.open(wsUrl) { line -> DeleteLogger.log("fnOS", line) }
+        val client = FnOsClient.open(wsUrl, NasAccountStore.deviceId())
         val err = client.connect()
         if (err != null) {
-            DeleteLogger.log("session", "连接失败：$err")
             runCatching { client.close() }
             null to friendlyConnectError(err)
         } else {
-            DeleteLogger.log("session", "连接就绪")
             client to null
         }
     }
 
     suspend fun login(client: FnOsClient, user: String, pwd: String): FnOsClient.LoginOutcome =
         withContext(Dispatchers.IO) {
-            DeleteLogger.log("login", "开始登录 user=「$user」密码 ${pwd.length} 位")
-            val out = client.login(user, pwd)
-            DeleteLogger.log("login", "登录结果：${describeLogin(out)}")
-            out
+            client.login(user, pwd)
         }
 
     suspend fun verifyTwoFactor(
@@ -117,32 +101,13 @@ object SongDeleter {
         code: String,
         accessToken: String
     ): FnOsClient.LoginOutcome = withContext(Dispatchers.IO) {
-        DeleteLogger.log("login", "提交两步验证码（${code.length} 位）")
-        val out = client.verifyTwoFactor(code, accessToken)
-        DeleteLogger.log("login", "两步验证结果：${describeLogin(out)}")
-        out
+        client.verifyTwoFactor(code, accessToken)
     }
 
     suspend fun removeToTrash(client: FnOsClient, path: String): FnOsClient.DeleteOutcome =
         withContext(Dispatchers.IO) {
-            DeleteLogger.log("delete", "调用 file.rm 进回收站：$path")
-            val out = client.removeToTrash(path)
-            DeleteLogger.log("delete", "file.rm 返回：${describeDelete(out)}")
-            out
+            client.removeToTrash(path)
         }
-
-    private fun describeLogin(out: FnOsClient.LoginOutcome): String = when (out) {
-        is FnOsClient.LoginOutcome.Success -> "成功（已拿到签名密钥）"
-        is FnOsClient.LoginOutcome.Rejected -> "被拒 errno=${out.errno} msg=${out.message}"
-        is FnOsClient.LoginOutcome.TwoFactor -> "需要两步验证（accessToken ${out.accessToken.length} 字符）"
-        is FnOsClient.LoginOutcome.SetupRequired -> "需先去网页端绑定两步验证：${out.message}"
-        is FnOsClient.LoginOutcome.Unreachable -> "网络/协议问题：${out.message}"
-    }
-
-    private fun describeDelete(out: FnOsClient.DeleteOutcome): String = when (out) {
-        is FnOsClient.DeleteOutcome.Success -> "成功（已进回收站）"
-        is FnOsClient.DeleteOutcome.Failed -> "失败 errno=${out.errno} msg=${out.message}"
-    }
 
     private fun friendlyConnectError(raw: String): String = when {
         raw.contains("timeout", true) || raw.contains("超时") ->
@@ -162,27 +127,21 @@ object SongDeleter {
      */
     @androidx.media3.common.util.UnstableApi
     fun cleanupAfterDelete(ctx: Context, song: Song) {
-        DeleteLogger.log("cleanup", "开始清理本地痕迹：id=${song.id}「${song.title}」")
         // 1) 曲库缓存（列表 + filesDir/feiniu_cache.json + 歌单内存缓存）
         runCatching { SourceManager.removeSong(song.id) }
-            .onFailure { DeleteLogger.log("cleanup", "移出曲库失败：${it.message}") }
         // 2) 播放队列（含存档，避免下次启动又把它恢复回来）
         runCatching { PlayerManager.removeSongFromQueue(song.id) }
-            .onFailure { DeleteLogger.log("cleanup", "移出播放队列失败：${it.message}") }
         // 3) 音频缓存：SimpleCache 的 key 就是播放 URL（NAS）或 content:// uri（本地）
         val cache = runCatching { CacheManager.cache(ctx) }.getOrNull()
         if (cache != null) {
             runCatching { cache.removeResource(song.data) }
             runCatching { cache.removeResource(song.mediaUri.toString()) }
         } else {
-            DeleteLogger.log("cleanup", "拿不到音频缓存实例，跳过")
         }
         // 4) 歌词缓存
         runCatching { deleteLyricsCache(ctx, song) }
-            .onFailure { DeleteLogger.log("cleanup", "删歌词缓存失败：${it.message}") }
         // 5) 标记曲库需要重拉一次（下次切后台才真正去 NAS 拉，平时切后台不拉）
         runCatching { LibraryAutoRefresh.markLibraryDirty() }
-        DeleteLogger.log("cleanup", "本地清理完成，已标记曲库待刷新")
     }
 
     /** 内嵌歌词 + 在线歌词的磁盘缓存一起删（文件名规则和播放页/匹配器保持一致） */
@@ -208,13 +167,10 @@ object SongDeleter {
     /** 本地歌曲：我们自己删（Android 9 及以下走这里；Android 10+ 由系统确认框删完再回到这里做清理） */
     fun deleteLocalDirect(ctx: Context, song: Song): Boolean {
         val uri = song.mediaUri
-        DeleteLogger.log("local", "直接删本地文件：uri=$uri data=「${song.data}」")
         runCatching { ctx.contentResolver.delete(uri, null, null) }
-            .onFailure { DeleteLogger.log("local", "MediaStore 删除失败：${it.javaClass.simpleName}: ${it.message}") }
         // MediaStore 删不掉（没有 WRITE 权限 / 索引已失效）时直接删文件（App 有 MANAGE_EXTERNAL_STORAGE）
         if (song.data.isNotEmpty() && !song.data.startsWith("content://")) {
             val ok = runCatching { File(song.data).delete() }.getOrDefault(false)
-            DeleteLogger.log("local", "File.delete 结果=$ok 文件仍存在=${File(song.data).exists()}")
         }
         // 判断是否真的没了：MediaStore 查不到即为成功
         val gone = runCatching {
@@ -222,7 +178,6 @@ object SongDeleter {
                 !c.moveToFirst()
             } ?: true
         }.getOrDefault(true)
-        DeleteLogger.log("local", "MediaStore 复查：${if (gone) "已不存在" else "仍然存在"}")
         return gone
     }
 }

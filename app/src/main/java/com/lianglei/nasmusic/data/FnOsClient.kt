@@ -40,9 +40,11 @@ import javax.crypto.spec.SecretKeySpec
  */
 class FnOsClient private constructor(
     private val wsUrl: String,
-    // v1.5.76：日志回调（删除流程把每一步写进 Download/NASMusic/*.log）
-    private val logger: ((String) -> Unit)? = null,
+    /** 本机设备标识：必须长期不变，飞牛端"信任本设备"就是靠它认人 */
+    deviceId: String,
 ) : AutoCloseable {
+
+    private val did: String = deviceId.ifEmpty { UUID.randomUUID().toString().replace("-", "").take(16) }
 
     /** 登录结果。TwoFactor 表示要用户再补一个 6 位动态验证码。 */
     sealed class LoginOutcome {
@@ -81,41 +83,33 @@ class FnOsClient private constructor(
         private set
 
     /** 主动关闭时不再把 EOF 记成"连接失败"（日志会误导） */
-    @Volatile private var closedByUs = false
 
     /** 打开连接并拿到 RSA 公钥。返回 null 表示成功，否则是给用户看的原因。 */
     fun connect(): String? {
         if (wsUrl.isEmpty()) return "没有可用的 NAS 地址"
-        log("连接 $wsUrl")
         val req = Request.Builder().url(wsUrl).build()
         ws = http.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                log("WebSocket 已连接")
                 openLatch.countDown()
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
-                log("收 ← ${redact(text)}")
                 inbox.offer(text)
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 // 连不上多数是端口没开放/不在同一网段/反向代理只透了 /music
                 openError = t.message?.take(120) ?: t.javaClass.simpleName
-                if (closedByUs) log("连接已按流程关闭")
-                else log("WebSocket 失败：${t.javaClass.simpleName}: ${t.message}")
                 openLatch.countDown()
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
-                log("WebSocket 关闭 code=$code reason=$reason")
             }
         })
         if (!openLatch.await(8, TimeUnit.SECONDS)) return "连接飞牛系统超时（8 秒）"
         openError?.let { return it }
         // 第一条必须是取公钥（不加密、不签名）
         val reqid = newReqId()
-        log("发 → util.crypto.getRSAPub reqid=$reqid")
         if (!sendRaw(JSONObject().put("reqid", reqid).put("req", "util.crypto.getRSAPub").toString())) {
             return "连接已断开，无法发送请求"
         }
@@ -124,7 +118,6 @@ class FnOsClient private constructor(
         if (pub.isEmpty()) return "飞牛系统未返回加密公钥，可能版本不兼容"
         pubPem = pub
         si = resp.optString("si", "")
-        log("拿到 RSA 公钥（${pub.length} 字符），si=$si")
         return null
     }
 
@@ -140,7 +133,7 @@ class FnOsClient private constructor(
             put("deviceType", "Browser")
             put("deviceName", "NAS Music Android")
             put("stay", stay)
-            put("did", deviceId)
+            put("did", did)
             put("si", si)
         }
         val frame = try {
@@ -148,15 +141,13 @@ class FnOsClient private constructor(
         } catch (t: Throwable) {
             return LoginOutcome.Unreachable("本地加密失败：${t.message ?: t.javaClass.simpleName}")
         }
-        log("发 → user.login（user=$user，密码 ${password.length} 位，AES key 32B / iv 16B / RSA 加密）")
-        log("登录报文摘要：iv=${frame.optString("iv").take(8)}… rsa=${frame.optString("rsa").length}B aes=${frame.optString("aes").length}B")
         if (!sendRaw(frame.toString())) return LoginOutcome.Unreachable("连接已断开")
         val resp = await(null, 15_000) ?: return LoginOutcome.Unreachable("登录请求超时")
         return parseLoginResponse(resp)
     }
 
     /** 两步验证：提交 6 位验证码。 */
-    fun verifyTwoFactor(code: String, accessToken: String, trustDevice: Boolean = false): LoginOutcome {
+    fun verifyTwoFactor(code: String, accessToken: String, trustDevice: Boolean = true): LoginOutcome {
         val pub = pubPem ?: return LoginOutcome.Unreachable("尚未连接飞牛系统")
         val reqid = newReqId()
         val payload = JSONObject().apply {
@@ -168,7 +159,7 @@ class FnOsClient private constructor(
             put("stay", 1)
             put("deviceType", "Browser")
             put("deviceName", "NAS Music Android")
-            put("did", deviceId)
+            put("did", did)
             put("si", si)
         }
         val frame = try {
@@ -176,7 +167,6 @@ class FnOsClient private constructor(
         } catch (t: Throwable) {
             return LoginOutcome.Unreachable("本地加密失败：${t.message ?: t.javaClass.simpleName}")
         }
-        log("发 → user.2fa.loginVerify（code=${code.take(2)}****，trustDevice=$trustDevice）")
         if (!sendRaw(frame.toString())) return LoginOutcome.Unreachable("连接已断开")
         val resp = await(null, 15_000) ?: return LoginOutcome.Unreachable("验证码校验超时")
         return parseLoginResponse(resp)
@@ -202,13 +192,11 @@ class FnOsClient private constructor(
         //    不能发删除请求，否则 NAS 只回一个没人听的失败帧，界面容易误报成功。
         val visible = waitVisible(key, dir, name, attempts = 3)
         when (visible) {
-            true -> log("权限预检：目录「$dir」里能看到「$name」")
+            true -> Unit
             false -> {
-                log("权限预检：目录能看到，但里面没有这首歌")
                 return DeleteOutcome.Failed(4100, "NAS 该目录里已经找不到这个文件（可能已被删除或改名）")
             }
             null -> {
-                log("权限预检：列不出目录「$dir」（errno=${lastLsErrno}），判定当前账号没权限")
                 return DeleteOutcome.Failed(
                     if (lastLsErrno != 0) lastLsErrno else 4101,
                     "当前 NAS 账号（uid=$uid${if (admin) "，管理员" else ""}）看不到这首歌所在的目录，" +
@@ -229,7 +217,6 @@ class FnOsClient private constructor(
             })
         }
         if (!sendSigned(key, payload.toString())) return DeleteOutcome.Failed(0, "连接已断开，请重试")
-        log("发 → file.rm files=[$path] moveToTrashbin=true reqid=$reqid")
 
         // ① 等受理：同步 result，或 sysNotify=taskInfo 的任务号
         var taskId: String? = null
@@ -238,23 +225,19 @@ class FnOsClient private constructor(
             val frame = pollFrame(ackDeadline - System.currentTimeMillis()) ?: break
             when (val v = classifyRmFrame(frame, reqid)) {
                 is RmVerdict.Ok -> {
-                    log("file.rm 同步返回成功")
                     return DeleteOutcome.Success
                 }
                 is RmVerdict.Bad -> {
-                    log("file.rm 失败：errno=${v.errno} ${v.message}")
                     return DeleteOutcome.Failed(v.errno, v.message)
                 }
                 is RmVerdict.Accepted -> {
                     taskId = v.taskId
-                    log("file.rm 已受理为后台任务 taskId=「$taskId」")
                     break
                 }
                 is RmVerdict.Ignore -> Unit
             }
         }
         if (taskId.isNullOrEmpty()) {
-            log("15 秒内没拿到删除任务号")
             return DeleteOutcome.Failed(0, "NAS 没有确认这次删除请求（15 秒超时），详见日志")
         }
 
@@ -268,11 +251,9 @@ class FnOsClient private constructor(
             if (frame != null) {
                 when (val v = classifyRmFrame(frame, reqid)) {
                     is RmVerdict.Ok -> {
-                        log("file.rm 任务完成后返回成功")
                         return DeleteOutcome.Success
                     }
                     is RmVerdict.Bad -> {
-                        log("file.rm 任务失败：errno=${v.errno} ${v.message}")
                         return DeleteOutcome.Failed(v.errno, v.message)
                     }
                     else -> Unit
@@ -281,14 +262,12 @@ class FnOsClient private constructor(
             val nowVisible = waitVisible(key, dir, name, attempts = 1)
             when (nowVisible) {
                 false -> {
-                    log("核对：目录里已经没有「$name」→ 删除成功")
                     return DeleteOutcome.Success
                 }
                 true -> lastNote = "文件仍在目录里"
                 null -> lastNote = "列不出目录（errno=$lastLsErrno）"
             }
         }
-        log("核对超时：$lastNote")
         return DeleteOutcome.Failed(
             if (lastLsErrno != 0) lastLsErrno else 0,
             "NAS 已受理删除任务，但 15 秒后这首歌仍在原目录（$lastNote），请稍后刷新确认"
@@ -309,7 +288,6 @@ class FnOsClient private constructor(
         val echoReqid = frame.optString("reqid", "")
         val mine = infoReqid == reqid || echoReqid == reqid
         if (!mine && (infoReqid.isNotEmpty() || echoReqid.isNotEmpty())) {
-            log("忽略与本次删除无关的帧：${redact(frame.toString())}")
             return RmVerdict.Ignore
         }
         val result = frame.optString("result", "")
@@ -321,7 +299,6 @@ class FnOsClient private constructor(
             val id = info.optString("taskId", "")
             if (id.isNotEmpty()) return RmVerdict.Accepted(id)
         }
-        log("暂不认识的帧：${redact(frame.toString())}")
         return RmVerdict.Ignore
     }
 
@@ -362,11 +339,9 @@ class FnOsClient private constructor(
             // 注意：file.ls 成功时**不带 result 字段**，直接回 {"files":[...],"uver":...,"reqid":...}
             if (result == "fail" || errno != 0) {
                 lastLsErrno = errno
-                log("file.ls 失败：result=$result errno=$errno")
                 return null
             }
             if (!resp.has("files")) {
-                log("file.ls 返回里没有 files 字段：${redact(resp.toString())}")
                 return null
             }
             lastLsErrno = 0
@@ -404,7 +379,6 @@ class FnOsClient private constructor(
     }
 
     override fun close() {
-        closedByUs = true
         runCatching { ws?.close(1000, null) }
         runCatching { http.dispatcher.executorService.shutdown() }
         ws = null
@@ -412,40 +386,17 @@ class FnOsClient private constructor(
 
     // ---------------------------------------------------------------- 内部实现
 
-    private fun log(msg: String) {
-        logger?.invoke(msg)
-    }
-
-    /** 日志里抹掉 token/secret/accessToken/pub 这种敏感串，只留形状 */
-    private fun redact(body: String): String = runCatching {
-        var s = body
-        for (k in listOf("token", "secret", "accessToken", "pub")) {
-            s = Regex("\"$k\"\\s*:\\s*\"[^\"]*\"").replace(s) { "\"$k\":\"***\"" }
-        }
-        if (s.length > 600) s.take(600) + "…(截断)" else s
-    }.getOrDefault(body.take(200))
-
     private fun parseLoginResponse(resp: JSONObject): LoginOutcome {
         val result = resp.optString("result", "")
         val token = resp.optString("token", "")
         val secret = resp.optString("secret", "")
-        log(
-            "登录响应解析：result=$result errno=${resp.optInt("errno", 0)} " +
-                "token=${if (token.isEmpty()) "无" else "${token.length}字符"} " +
-                "secret=${if (secret.isEmpty()) "无" else "${secret.length}字符"} " +
-                "2fa绑定=${resp.optBoolean("isBindTwofaSecret", false)} " +
-                "强制2fa=${resp.optBoolean("isTwofaEnforced", false)} " +
-                "信任设备=${resp.optBoolean("isTrustedDevice", true)}"
-        )
         if (result == "succ" && token.isNotEmpty() && secret.isNotEmpty()) {
             val raw = decryptSecret(secret) ?: run {
-                log("secret 解密失败（AES key/iv 对不上）")
                 return LoginOutcome.Rejected(0, "无法解密 NAS 返回的签名密钥")
             }
             hmacKey = raw
             uid = resp.optInt("uid", 0)
             admin = resp.optBoolean("admin", false)
-            log("登录成功：uid=$uid admin=$admin HMAC key ${raw.size}B")
             return LoginOutcome.Success
         }
         // 账号已绑定两步验证，且当前设备未被信任
@@ -549,11 +500,7 @@ class FnOsClient private constructor(
     }
 
     companion object {
-        /** 一次删除会话用的设备标识（服务端只用来区分"受信设备"，每次新建即可） */
-        private val deviceId: String = UUID.randomUUID().toString().replace("-", "").take(16)
-
-        fun open(wsUrl: String, logger: ((String) -> Unit)? = null): FnOsClient =
-            FnOsClient(wsUrl, logger)
+        fun open(wsUrl: String, deviceId: String): FnOsClient = FnOsClient(wsUrl, deviceId)
 
         private fun newReqId(): String =
             System.currentTimeMillis().toString() + UUID.randomUUID().toString().replace("-", "").take(8)

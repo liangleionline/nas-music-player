@@ -63,7 +63,6 @@ object LibraryAutoRefresh {
     fun markLibraryDirty() {
         dirtyCache = true
         runCatching { prefs?.edit()?.putBoolean(KEY_DIRTY, true)?.apply() }
-        DeleteLogger.log("refresh", "标记曲库待刷新（下次切后台才会拉）")
     }
 
     private fun isLibraryDirty(): Boolean =
@@ -80,23 +79,18 @@ object LibraryAutoRefresh {
     fun onAppBackground() {
         val src = SourceManager.current.value
         if (src != MusicSource.FEINIU) {
-            DeleteLogger.log("refresh", "切后台：音源不是飞牛（$src），不刷新")
             return
         }
         if (!SourceManager.fnConnected.value) {
-            DeleteLogger.log("refresh", "切后台：飞牛未连接，不刷新")
             return
         }
         if (running.value) {
-            DeleteLogger.log("refresh", "切后台：已经在刷新中，跳过")
             return
         }
         // 没删过歌就不拉：每次切后台都整库重拉太费流量/电量
         if (!isLibraryDirty()) {
-            DeleteLogger.log("refresh", "切后台：没删过歌，不刷新")
             return
         }
-        DeleteLogger.log("refresh", "切后台：检测到删过歌，开始静默全量刷新")
         triggeredByBackground = true
         finishedInBackground = false
         start()
@@ -131,7 +125,6 @@ object LibraryAutoRefresh {
         progressText.value = "正在连接服务器..."
         job = scope.launch {
             var ok = false
-            DeleteLogger.log("refresh", "全量刷新开始")
             try {
                 SourceManager.refreshFeiniu(
                     onProgress = { msg -> progressText.value = msg },
@@ -144,16 +137,11 @@ object LibraryAutoRefresh {
                 ok = true
             } catch (t: Throwable) {
                 progressText.value = "同步失败：${t.message ?: t.javaClass.simpleName}"
-                DeleteLogger.log("refresh", "全量刷新异常：${t.javaClass.simpleName}: ${t.message}")
             } finally {
                 running.value = false
                 job = null
                 // 拉成功说明曲库是最新的，脏标记清掉：下次切后台不用再拉
                 if (ok) clearLibraryDirty()
-                DeleteLogger.log(
-                    "refresh",
-                    "全量刷新结束：ok=$ok 已加载=${loaded.value} 总数=${total.value} 脏标记=${isLibraryDirty()}"
-                )
                 if (triggeredByBackground) {
                     triggeredByBackground = false
                     finishedInBackground = ok
