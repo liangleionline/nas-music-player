@@ -338,7 +338,10 @@ private fun HomeContent(
     val statusInsetPx = WindowInsets.statusBars.getTop(density)
     val fallbackStatusBarPx = remember(context) { systemStatusBarPx(context) }
     val topClearance = with(density) {
-        (if (statusInsetPx > 0) statusInsetPx else fallbackStatusBarPx).toDp()
+        val px = if (statusInsetPx > 0) statusInsetPx else fallbackStatusBarPx
+        // 两道兜底都取不到时（极少数定制 ROM 没有 status_bar_height 资源）按 24dp 走：
+        // 宁可多留一点，也不能让三个控件再压回状态栏上
+        if (px > 0) px.toDp() else 24.dp
     }
 
     val currentSource by SourceManager.current.collectAsStateWithLifecycle()
