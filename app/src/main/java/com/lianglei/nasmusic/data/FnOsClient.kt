@@ -198,8 +198,10 @@ class FnOsClient private constructor(
             })
         }
         if (!sendSigned(key, payload.toString())) return DeleteOutcome.Failed(0, "连接已断开，请重试")
-        log("发 → file.rm（带签名）files=[$path] moveToTrashbin=true")
-        val resp = await(null, 20_000) ?: return DeleteOutcome.Failed(0, "删除请求超时（NAS 没有响应）")
+        log("发 → file.rm（带签名）files=[$path] moveToTrashbin=true reqid=$reqid")
+        // 只认自己 reqid 的响应（服务端不回声 reqid 的帧也接受），别把别的推送/迟到响应当结果
+        val resp = await(reqid, 20_000) ?: return DeleteOutcome.Failed(0, "删除请求超时（NAS 没有响应）")
+        log("file.rm 响应对上 reqid=${resp.optString("reqid", "(无)")}")
         val result = resp.optString("result", "")
         val errno = resp.optInt("errno", 0)
         val msg = resp.optString("msg", "").ifEmpty { resp.optString("errmsg", "") }
