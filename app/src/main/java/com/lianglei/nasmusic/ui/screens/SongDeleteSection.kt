@@ -25,6 +25,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.lianglei.nasmusic.R
+import com.lianglei.nasmusic.data.DeleteLogger
 import com.lianglei.nasmusic.data.FnOsClient
 import com.lianglei.nasmusic.data.LibraryAutoRefresh
 import com.lianglei.nasmusic.data.NasAccountStore
@@ -79,6 +80,7 @@ internal fun SongDeleteSection(song: Song, ctx: Context, onDeleted: () -> Unit) 
     val systemDeleteLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartIntentSenderForResult()
     ) { result ->
+        DeleteLogger.log("local", "系统删除确认框返回：resultCode=${result.resultCode}（RESULT_OK=${Activity.RESULT_OK}）")
         if (result.resultCode == Activity.RESULT_OK) {
             // 系统已经删掉了文件，这里只需要把 App 内的痕迹清掉
             SongDeleter.cleanupAfterDelete(ctx, song)
@@ -86,6 +88,7 @@ internal fun SongDeleteSection(song: Song, ctx: Context, onDeleted: () -> Unit) 
             step = DeleteStep.Idle
             onDeleted()
         } else {
+            DeleteLogger.log("local", "用户取消或系统未删除")
             step = DeleteStep.Idle
             Toast.makeText(ctx, ctx.getString(R.string.delete_canceled), Toast.LENGTH_SHORT).show()
         }
@@ -98,7 +101,10 @@ internal fun SongDeleteSection(song: Song, ctx: Context, onDeleted: () -> Unit) 
 
     fun finishNasSuccess() {
         closeSession()
+        DeleteLogger.log("ui", "开始同步 App 内数据（曲库/队列/缓存/歌词）")
         SongDeleter.cleanupAfterDelete(ctx, song)
+        DeleteLogger.log("ui", "流程结束（成功）")
+        DeleteLogger.finish()
         Toast.makeText(ctx, ctx.getString(R.string.delete_success_nas), Toast.LENGTH_LONG).show()
         step = DeleteStep.Idle
         onDeleted()
@@ -106,11 +112,14 @@ internal fun SongDeleteSection(song: Song, ctx: Context, onDeleted: () -> Unit) 
 
     fun launchSystemDelete() {
         val uri = SongDeleter.localUri(song)
+        DeleteLogger.log("local", "拉起系统删除流程 uri=$uri SDK=${Build.VERSION.SDK_INT}")
         if (Build.VERSION.SDK_INT >= 30) {
             try {
                 val pi = MediaStore.createDeleteRequest(ctx.contentResolver, listOf(uri))
                 systemDeleteLauncher.launch(IntentSenderRequest.Builder(pi.intentSender).build())
+                DeleteLogger.log("local", "已拉起 MediaStore.createDeleteRequest 系统确认框")
             } catch (t: Throwable) {
+                DeleteLogger.log("local", "拉起系统删除确认失败：${t.javaClass.simpleName}: ${t.message}")
                 errorText = "拉起系统删除确认失败：${t.message ?: t.javaClass.simpleName}"
                 step = DeleteStep.Error
             }
@@ -147,24 +156,43 @@ internal fun SongDeleteSection(song: Song, ctx: Context, onDeleted: () -> Unit) 
     }
 
     fun startDelete() {
+        // 每次点按钮开一个新日志文件：Download/NASMusic/delete-yyyyMMdd-HHmmss.log
+        val logPath = DeleteLogger.start(ctx)
+        DeleteLogger.log("ui", "点击【永久删除】id=${song.id} 标题「${song.title}」艺术家「${song.artist}」")
+        DeleteLogger.log("ui", "专辑「${song.album}」目录「${song.folder}」")
+        DeleteLogger.log("ui", "data=「${song.data}」")
+        DeleteLogger.log("ui", "nasPath=「${song.nasPath}」 mediaUri=${song.mediaUri}")
+        DeleteLogger.log("ui", "判断音源：isNasSong=${SongDeleter.isNasSong(song)} 曲库刷新中=${LibraryAutoRefresh.isRunning()}")
+        DeleteLogger.log("ui", "日志文件：${logPath ?: "（创建失败，只能看 logcat）"}")
         busyText = ctx.getString(R.string.delete_busy)
         if (LibraryAutoRefresh.isRunning()) {
+            DeleteLogger.log("ui", "曲库正在全量更新，先拦住删除")
             step = DeleteStep.RefreshBlocked
             return
         }
         if (SongDeleter.isNasSong(song)) {
+            DeleteLogger.log("ui", "NAS 歌曲 → 弹确认框")
             step = DeleteStep.ConfirmNas
         } else {
-            if (SongDeleter.localNeedsOwnConfirm()) step = DeleteStep.ConfirmLocal
-            else launchSystemDelete()
+            if (SongDeleter.localNeedsOwnConfirm()) {
+                DeleteLogger.log("ui", "本地歌曲（Android ${Build.VERSION.SDK_INT}<29）→ 自己的确认框")
+                step = DeleteStep.ConfirmLocal
+            } else {
+                DeleteLogger.log("ui", "本地歌曲 → 拉起系统删除确认框")
+                launchSystemDelete()
+            }
         }
     }
 
     fun doRemoveNow(client: FnOsClient) {
         scope.launch {
             // 1) 定位文件真实路径（老缓存要现查一次，查到会回填缓存）
-            val path = runCatching { SongDeleter.resolveNasPath(song) }.getOrNull()
+            DeleteLogger.log("ui", "开始定位 NAS 上的真实文件路径")
+            val path = runCatching { SongDeleter.resolveNasPath(song) }
+                .onFailure { DeleteLogger.log("ui", "定位路径抛异常：${it.javaClass.simpleName}: ${it.message}") }
+                .getOrNull()
             if (path == null) {
+                DeleteLogger.log("ui", "拿不到可删除路径，终止（未向 NAS 发删除请求）")
                 closeSession()
                 errorText = ctx.getString(R.string.delete_no_path)
                 step = DeleteStep.Error
@@ -173,8 +201,12 @@ internal fun SongDeleteSection(song: Song, ctx: Context, onDeleted: () -> Unit) 
             busyText = ctx.getString(R.string.delete_busy)
             // 2) 交给 fnOS：file.rm + moveToTrashbin=true（进回收站，可找回）
             when (val r = SongDeleter.removeToTrash(client, path)) {
-                is FnOsClient.DeleteOutcome.Success -> finishNasSuccess()
+                is FnOsClient.DeleteOutcome.Success -> {
+                    DeleteLogger.log("ui", "NAS 删除成功，开始清理本地")
+                    finishNasSuccess()
+                }
                 is FnOsClient.DeleteOutcome.Failed -> {
+                    DeleteLogger.log("ui", "NAS 删除失败，弹错误框：errno=${r.errno} ${r.message}")
                     closeSession()
                     errorText = r.message
                     step = DeleteStep.Error
@@ -184,11 +216,13 @@ internal fun SongDeleteSection(song: Song, ctx: Context, onDeleted: () -> Unit) 
     }
 
     fun openSessionThenLogin(user: String, pwd: String, userInitiated: Boolean) {
+        DeleteLogger.log("ui", "打开 fnOS 会话并登录（用户手动输入=$userInitiated，账号=「$user」）")
         busyText = ctx.getString(R.string.delete_busy)
         step = DeleteStep.Busy
         scope.launch {
             val (client, err) = SongDeleter.openSession()
             if (client == null) {
+                DeleteLogger.log("ui", "连不上 fnOS：${err ?: "未知原因"}")
                 closeSession()
                 errorText = err ?: "连不上飞牛系统"
                 step = DeleteStep.Error
@@ -202,17 +236,20 @@ internal fun SongDeleteSection(song: Song, ctx: Context, onDeleted: () -> Unit) 
                     doRemoveNow(client)
                 }
                 is FnOsClient.LoginOutcome.TwoFactor -> {
+                    DeleteLogger.log("ui", "需要两步验证，弹验证码框")
                     twofaToken = out.accessToken
                     twofaCode = ""
                     twofaError = ""
                     step = DeleteStep.TwoFactor(out.accessToken)
                 }
                 is FnOsClient.LoginOutcome.SetupRequired -> {
+                    DeleteLogger.log("ui", "账号被强制两步验证但未绑定：${out.message}")
                     closeSession()
                     errorText = out.message
                     step = DeleteStep.Error
                 }
                 is FnOsClient.LoginOutcome.Rejected -> {
+                    DeleteLogger.log("ui", "登录被拒（errno=${out.errno}）：${out.message}")
                     closeSession()
                     if (!userInitiated) {
                         // 自动拿飞牛音乐账号试的 → 失败就引导用户填 NAS 账号
@@ -228,6 +265,7 @@ internal fun SongDeleteSection(song: Song, ctx: Context, onDeleted: () -> Unit) 
                     }
                 }
                 is FnOsClient.LoginOutcome.Unreachable -> {
+                    DeleteLogger.log("ui", "登录请求不可达：${out.message}")
                     closeSession()
                     errorText = out.message
                     step = DeleteStep.Error
@@ -239,14 +277,17 @@ internal fun SongDeleteSection(song: Song, ctx: Context, onDeleted: () -> Unit) 
     fun beginNasDelete() {
         // 先用记住的 NAS 账号，其次用本次登录飞牛音乐的账号，都没有就直接让用户输
         if (NasAccountStore.hasSaved()) {
+            DeleteLogger.log("ui", "使用保存过的 NAS 系统账号：${NasAccountStore.savedUser()}")
             openSessionThenLogin(NasAccountStore.savedUser(), NasAccountStore.savedPassword(), false)
         } else if (NasAccountStore.sessionMusicPassword.isNotEmpty()) {
+            DeleteLogger.log("ui", "试用本次飞牛音乐登录账号：${NasAccountStore.sessionMusicUser}")
             openSessionThenLogin(
                 NasAccountStore.sessionMusicUser.ifEmpty { loginUser },
                 NasAccountStore.sessionMusicPassword,
                 false
             )
         } else {
+            DeleteLogger.log("ui", "没有可用 NAS 账号，直接弹账号密码框")
             loginUser = NasAccountStore.prefillUser()
             loginPwd = ""
             loginError = ctx.getString(R.string.delete_login_required)
@@ -291,7 +332,10 @@ internal fun SongDeleteSection(song: Song, ctx: Context, onDeleted: () -> Unit) 
             title = { Text(stringResource(R.string.delete_confirm_title)) },
             text = { Text(stringResource(R.string.delete_confirm_nas, song.title)) },
             confirmButton = {
-                TextButton(onClick = { beginNasDelete() }) {
+                TextButton(onClick = {
+                    DeleteLogger.log("ui", "用户在 NAS 删除确认框点了【永久删除】")
+                    beginNasDelete()
+                }) {
                     Text(stringResource(R.string.delete_song_btn), color = Color(0xFFE0463F))
                 }
             },
@@ -448,9 +492,26 @@ internal fun SongDeleteSection(song: Song, ctx: Context, onDeleted: () -> Unit) 
         is DeleteStep.Error -> AlertDialog(
             onDismissRequest = { step = DeleteStep.Idle },
             title = { Text(stringResource(R.string.delete_failed_title)) },
-            text = { Text(errorText) },
+            text = {
+                Column {
+                    Text(errorText)
+                    val logPath = DeleteLogger.currentDisplayPath
+                    if (logPath != null) {
+                        Spacer(Modifier.height(10.dp))
+                        Text(
+                            "详细日志：$logPath",
+                            fontSize = 11.sp,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            },
             confirmButton = {
-                TextButton(onClick = { step = DeleteStep.Idle }) { Text(stringResource(R.string.ok)) }
+                TextButton(onClick = {
+                    DeleteLogger.log("ui", "关闭失败提示，本轮日志收尾")
+                    DeleteLogger.finish()
+                    step = DeleteStep.Idle
+                }) { Text(stringResource(R.string.ok)) }
             }
         )
 

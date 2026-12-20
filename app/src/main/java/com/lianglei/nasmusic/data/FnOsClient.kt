@@ -38,7 +38,11 @@ import javax.crypto.spec.SecretKeySpec
  *
  * 整个类里除 [close] 外都是阻塞调用，必须在 IO 线程上调用。
  */
-class FnOsClient private constructor(private val wsUrl: String) : AutoCloseable {
+class FnOsClient private constructor(
+    private val wsUrl: String,
+    // v1.5.76：日志回调（删除流程把每一步写进 Download/NASMusic/*.log）
+    private val logger: ((String) -> Unit)? = null,
+) : AutoCloseable {
 
     /** 登录结果。TwoFactor 表示要用户再补一个 6 位动态验证码。 */
     sealed class LoginOutcome {
@@ -79,28 +83,35 @@ class FnOsClient private constructor(private val wsUrl: String) : AutoCloseable 
     /** 打开连接并拿到 RSA 公钥。返回 null 表示成功，否则是给用户看的原因。 */
     fun connect(): String? {
         if (wsUrl.isEmpty()) return "没有可用的 NAS 地址"
+        log("连接 $wsUrl")
         val req = Request.Builder().url(wsUrl).build()
         ws = http.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                log("WebSocket 已连接")
                 openLatch.countDown()
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
+                log("收 ← ${redact(text)}")
                 inbox.offer(text)
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 // 连不上多数是端口没开放/不在同一网段/反向代理只透了 /music
                 openError = t.message?.take(120) ?: t.javaClass.simpleName
+                log("WebSocket 失败：${t.javaClass.simpleName}: ${t.message}")
                 openLatch.countDown()
             }
 
-            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {}
+            override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                log("WebSocket 关闭 code=$code reason=$reason")
+            }
         })
         if (!openLatch.await(8, TimeUnit.SECONDS)) return "连接飞牛系统超时（8 秒）"
         openError?.let { return it }
         // 第一条必须是取公钥（不加密、不签名）
         val reqid = newReqId()
+        log("发 → util.crypto.getRSAPub reqid=$reqid")
         if (!sendRaw(JSONObject().put("reqid", reqid).put("req", "util.crypto.getRSAPub").toString())) {
             return "连接已断开，无法发送请求"
         }
@@ -109,6 +120,7 @@ class FnOsClient private constructor(private val wsUrl: String) : AutoCloseable 
         if (pub.isEmpty()) return "飞牛系统未返回加密公钥，可能版本不兼容"
         pubPem = pub
         si = resp.optString("si", "")
+        log("拿到 RSA 公钥（${pub.length} 字符），si=$si")
         return null
     }
 
@@ -132,6 +144,8 @@ class FnOsClient private constructor(private val wsUrl: String) : AutoCloseable 
         } catch (t: Throwable) {
             return LoginOutcome.Unreachable("本地加密失败：${t.message ?: t.javaClass.simpleName}")
         }
+        log("发 → user.login（user=$user，密码 ${password.length} 位，AES key 32B / iv 16B / RSA 加密）")
+        log("登录报文摘要：iv=${frame.optString("iv").take(8)}… rsa=${frame.optString("rsa").length}B aes=${frame.optString("aes").length}B")
         if (!sendRaw(frame.toString())) return LoginOutcome.Unreachable("连接已断开")
         val resp = await(null, 15_000) ?: return LoginOutcome.Unreachable("登录请求超时")
         return parseLoginResponse(resp)
@@ -158,6 +172,7 @@ class FnOsClient private constructor(private val wsUrl: String) : AutoCloseable 
         } catch (t: Throwable) {
             return LoginOutcome.Unreachable("本地加密失败：${t.message ?: t.javaClass.simpleName}")
         }
+        log("发 → user.2fa.loginVerify（code=${code.take(2)}****，trustDevice=$trustDevice）")
         if (!sendRaw(frame.toString())) return LoginOutcome.Unreachable("连接已断开")
         val resp = await(null, 15_000) ?: return LoginOutcome.Unreachable("验证码校验超时")
         return parseLoginResponse(resp)
@@ -183,12 +198,21 @@ class FnOsClient private constructor(private val wsUrl: String) : AutoCloseable 
             })
         }
         if (!sendSigned(key, payload.toString())) return DeleteOutcome.Failed(0, "连接已断开，请重试")
+        log("发 → file.rm（带签名）files=[$path] moveToTrashbin=true")
         val resp = await(null, 20_000) ?: return DeleteOutcome.Failed(0, "删除请求超时（NAS 没有响应）")
         val result = resp.optString("result", "")
         val errno = resp.optInt("errno", 0)
         val msg = resp.optString("msg", "").ifEmpty { resp.optString("errmsg", "") }
-        return if (result == "succ") DeleteOutcome.Success
-        else DeleteOutcome.Failed(errno, humanError(errno, msg))
+        log("file.rm 结果：result=$result errno=$errno msg=$msg")
+        return when {
+            result == "succ" -> DeleteOutcome.Success
+            errno != 0 || msg.isNotEmpty() -> DeleteOutcome.Failed(errno, humanError(errno, msg))
+            // 连 errno/msg 都没有：多半是 req 被拒或回了别的形状，把原报文带出来方便定位
+            else -> DeleteOutcome.Failed(
+                0,
+                "NAS 回了无法识别的删除结果（result=\"$result\"）：${redact(resp.toString()).take(200)}"
+            )
+        }
     }
 
     override fun close() {
@@ -199,15 +223,40 @@ class FnOsClient private constructor(private val wsUrl: String) : AutoCloseable 
 
     // ---------------------------------------------------------------- 内部实现
 
+    private fun log(msg: String) {
+        logger?.invoke(msg)
+    }
+
+    /** 日志里抹掉 token/secret/accessToken/pub 这种敏感串，只留形状 */
+    private fun redact(body: String): String = runCatching {
+        var s = body
+        for (k in listOf("token", "secret", "accessToken", "pub")) {
+            s = Regex("\"$k\"\\s*:\\s*\"[^\"]*\"").replace(s) { "\"$k\":\"***\"" }
+        }
+        if (s.length > 600) s.take(600) + "…(截断)" else s
+    }.getOrDefault(body.take(200))
+
     private fun parseLoginResponse(resp: JSONObject): LoginOutcome {
         val result = resp.optString("result", "")
         val token = resp.optString("token", "")
         val secret = resp.optString("secret", "")
+        log(
+            "登录响应解析：result=$result errno=${resp.optInt("errno", 0)} " +
+                "token=${if (token.isEmpty()) "无" else "${token.length}字符"} " +
+                "secret=${if (secret.isEmpty()) "无" else "${secret.length}字符"} " +
+                "2fa绑定=${resp.optBoolean("isBindTwofaSecret", false)} " +
+                "强制2fa=${resp.optBoolean("isTwofaEnforced", false)} " +
+                "信任设备=${resp.optBoolean("isTrustedDevice", true)}"
+        )
         if (result == "succ" && token.isNotEmpty() && secret.isNotEmpty()) {
-            val raw = decryptSecret(secret) ?: return LoginOutcome.Rejected(0, "无法解密 NAS 返回的签名密钥")
+            val raw = decryptSecret(secret) ?: run {
+                log("secret 解密失败（AES key/iv 对不上）")
+                return LoginOutcome.Rejected(0, "无法解密 NAS 返回的签名密钥")
+            }
             hmacKey = raw
             uid = resp.optInt("uid", 0)
             admin = resp.optBoolean("admin", false)
+            log("登录成功：uid=$uid admin=$admin HMAC key ${raw.size}B")
             return LoginOutcome.Success
         }
         // 账号已绑定两步验证，且当前设备未被信任
@@ -314,7 +363,8 @@ class FnOsClient private constructor(private val wsUrl: String) : AutoCloseable 
         /** 一次删除会话用的设备标识（服务端只用来区分"受信设备"，每次新建即可） */
         private val deviceId: String = UUID.randomUUID().toString().replace("-", "").take(16)
 
-        fun open(wsUrl: String): FnOsClient = FnOsClient(wsUrl)
+        fun open(wsUrl: String, logger: ((String) -> Unit)? = null): FnOsClient =
+            FnOsClient(wsUrl, logger)
 
         private fun newReqId(): String =
             System.currentTimeMillis().toString() + UUID.randomUUID().toString().replace("-", "").take(8)
