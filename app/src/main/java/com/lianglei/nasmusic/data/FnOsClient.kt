@@ -186,34 +186,52 @@ class FnOsClient private constructor(
         val key = hmacKey ?: return DeleteOutcome.Failed(0, "登录状态已失效，请重新登录 NAS 账号")
         val path = absPath.trim().trimStart('/')
         if (path.isEmpty()) return DeleteOutcome.Failed(0, "这首歌没有可用的 NAS 文件路径")
+        val (first, unknown) = rmOnce(key, path, withDetails = true)
+        if (!unknown) return first
+        // 服务端回了看不懂的结果：去掉 details 再试一次（有的版本不接受 details 字段）
+        log("file.rm 结果无法识别，去掉 details 重试一次")
+        return rmOnce(key, path, withDetails = false).first
+    }
+
+    /** 发一次 file.rm；第二个返回值表示"服务端回了看不懂的东西"（可换参数重试） */
+    private fun rmOnce(
+        key: ByteArray,
+        path: String,
+        withDetails: Boolean
+    ): Pair<DeleteOutcome, Boolean> {
         val reqid = newReqId()
         val payload = JSONObject().apply {
             put("req", "file.rm")
             put("reqid", reqid)
             put("files", JSONArray().put(path))
             put("moveToTrashbin", true)
-            put("details", JSONObject().apply {
-                put("name", path.substringAfterLast('/'))
-                put("count", 1)
-            })
+            if (withDetails) {
+                put("details", JSONObject().apply {
+                    put("name", path.substringAfterLast('/'))
+                    put("count", 1)
+                })
+            }
         }
-        if (!sendSigned(key, payload.toString())) return DeleteOutcome.Failed(0, "连接已断开，请重试")
-        log("发 → file.rm（带签名）files=[$path] moveToTrashbin=true reqid=$reqid")
+        if (!sendSigned(key, payload.toString())) {
+            return DeleteOutcome.Failed(0, "连接已断开，请重试") to false
+        }
+        log("发 → file.rm files=[$path] moveToTrashbin=true details=$withDetails reqid=$reqid")
         // 只认自己 reqid 的响应（服务端不回声 reqid 的帧也接受），别把别的推送/迟到响应当结果
-        val resp = await(reqid, 20_000) ?: return DeleteOutcome.Failed(0, "删除请求超时（NAS 没有响应）")
+        val resp = await(reqid, 20_000)
+            ?: return DeleteOutcome.Failed(0, "删除请求超时（NAS 没有响应）") to false
         log("file.rm 响应对上 reqid=${resp.optString("reqid", "(无)")}")
         val result = resp.optString("result", "")
         val errno = resp.optInt("errno", 0)
         val msg = resp.optString("msg", "").ifEmpty { resp.optString("errmsg", "") }
         log("file.rm 结果：result=$result errno=$errno msg=$msg")
         return when {
-            result == "succ" -> DeleteOutcome.Success
-            errno != 0 || msg.isNotEmpty() -> DeleteOutcome.Failed(errno, humanError(errno, msg))
+            result == "succ" -> DeleteOutcome.Success to false
+            errno != 0 || msg.isNotEmpty() -> DeleteOutcome.Failed(errno, humanError(errno, msg)) to false
             // 连 errno/msg 都没有：多半是 req 被拒或回了别的形状，把原报文带出来方便定位
             else -> DeleteOutcome.Failed(
                 0,
                 "NAS 回了无法识别的删除结果（result=\"$result\"）：${redact(resp.toString()).take(200)}"
-            )
+            ) to true
         }
     }
 
