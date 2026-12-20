@@ -73,6 +73,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
+import androidx.navigation.NavHostController
 import androidx.compose.ui.unit.sp
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -165,7 +166,7 @@ private const val SWIPE_EDGE_LIMIT = 0.18f
 private const val COVER_FADE_MS = 220
 
 @Composable
-internal fun MorphPlayerHost() {
+internal fun MorphPlayerHost(nav: NavHostController? = null) {
     val scope = rememberCoroutineScope()
     LaunchedEffect(scope) { PlayerPage.attach(scope) }
 
@@ -600,6 +601,17 @@ internal fun MorphPlayerHost() {
                     song = song,
                     ctx = ctx,
                     onDismiss = { PlayerPage.sheetOpen = false },
+                    // v1.5.80：艺术家 / 专辑两行可点。点完先收播放页（缩回底部播放条），
+                    // 再把首页导航到对应的艺术家页 / 专辑页——播放页是画在内容之上的浮层，
+                    // 不收起的话跳过去也是被它整屏盖住，看着像"点了没反应"。
+                    onOpenArtist = if (nav == null) null else { name ->
+                        PlayerPage.close()
+                        openArtistPage(nav, name)
+                    },
+                    onOpenAlbum = if (nav == null) null else { albumId ->
+                        PlayerPage.close()
+                        openAlbumPage(nav, albumId)
+                    },
                 )
             }
 
@@ -1024,4 +1036,17 @@ private fun MarqueeOnceText(
             )
         }
     }
+}
+
+// ---------------- v1.5.80：播放页「更多」面板里艺术家 / 专辑两行的跳转 ----------------
+// 走的是首页 NavHost 已有的两条路由（和专辑列表 / 艺术家列表点条目完全一样）：
+//   artist/<URL 编码后的艺术家名>   album/<albumId>
+// 已经在同一个目的地时不重复入栈（launchSingleTop），避免连点两下退两次。
+private fun openArtistPage(nav: NavHostController, name: String) {
+    val encoded = java.net.URLEncoder.encode(name, "UTF-8").replace("+", "%20")
+    nav.navigate("artist/$encoded") { launchSingleTop = true }
+}
+
+private fun openAlbumPage(nav: NavHostController, albumId: Long) {
+    nav.navigate("album/$albumId") { launchSingleTop = true }
 }

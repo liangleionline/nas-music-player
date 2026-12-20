@@ -16,6 +16,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
@@ -2422,7 +2423,14 @@ private suspend fun animateSheetTo(
 //    在 sheetH=0 时就是 0.30——点下去背景先"啪"地暗一截。现在入场固定
 //    320ms、收起 240ms，遮罩 alpha 与面板展开比例严格同步（0 → 0.45）。
 @Composable
-internal fun TrackInfoSheet(song: Song, ctx: android.content.Context, onDismiss: () -> Unit) {
+internal fun TrackInfoSheet(
+    song: Song,
+    ctx: android.content.Context,
+    onDismiss: () -> Unit,
+    // v1.5.80：艺术家 / 专辑两行可点，点了跳到对应的艺术家页 / 专辑页
+    onOpenArtist: ((String) -> Unit)? = null,
+    onOpenAlbum: ((Long) -> Unit)? = null,
+) {
     var info by remember { mutableStateOf<com.lianglei.nasmusic.data.TrackInfo?>(null) }
     LaunchedEffect(song.id) {
         info = com.lianglei.nasmusic.data.trackInfoOf(song, ctx)
@@ -2474,6 +2482,17 @@ internal fun TrackInfoSheet(song: Song, ctx: android.content.Context, onDismiss:
                 // 收起结束再通过 onDismiss() 交回状态。
                 val ratio = (sheetH.value / panelHState.value.coerceAtLeast(1f)).coerceIn(0f, 1f)
                 animateSheet(0f, (240f * ratio).coerceIn(120f, 240f)) { onDismiss() }
+            }
+        }
+        // v1.5.80：点「艺术家」/「专辑」行——面板先收回、再交出去跳转。
+        // 不这样做的话面板还挂在播放页上，下面页面已经换了，退回来时状态对不上。
+        fun dismissThen(action: () -> Unit) {
+            if (dismissing) return
+            dismissing = true
+            val ratio = (sheetH.value / panelHState.value.coerceAtLeast(1f)).coerceIn(0f, 1f)
+            animateSheet(0f, (160f * ratio).coerceIn(90f, 160f)) {
+                onDismiss()
+                action()
             }
         }
         // 入场：面板量到高度的下一帧就起步，一次弹到内容高度。
@@ -2578,7 +2597,16 @@ internal fun TrackInfoSheet(song: Song, ctx: android.content.Context, onDismiss:
                             .verticalScroll(infoScroll)
                             .padding(start = 24.dp, end = 24.dp, top = 8.dp)
                     ) {
-                        TrackInfoRows(info ?: placeholder)
+                        TrackInfoRows(
+                            song = song,
+                            it = info ?: placeholder,
+                            onOpenArtist = if (onOpenArtist == null) null else { name ->
+                                dismissThen { onOpenArtist(name) }
+                            },
+                            onOpenAlbum = if (onOpenAlbum == null) null else { albumId ->
+                                dismissThen { onOpenAlbum(albumId) }
+                            },
+                        )
                     }
                     // 底部：固定在这里的【永久删除】（红底白字）
                     Column(Modifier.fillMaxWidth().padding(start = 24.dp, end = 24.dp)) {
@@ -2593,10 +2621,33 @@ internal fun TrackInfoSheet(song: Song, ctx: android.content.Context, onDismiss:
 
 /** 弹窗里的信息行（标题/艺术家/…/所在目录）。放在可滚动容器里，需为 ColumnScope */
 @Composable
-private fun ColumnScope.TrackInfoRows(it: com.lianglei.nasmusic.data.TrackInfo) {
+private fun ColumnScope.TrackInfoRows(
+    song: Song,
+    it: com.lianglei.nasmusic.data.TrackInfo,
+    onOpenArtist: ((String) -> Unit)? = null,
+    onOpenAlbum: ((Long) -> Unit)? = null,
+) {
     TrackInfoRow(stringResource(R.string.info_label_title), it.title)
-    TrackInfoRow(stringResource(R.string.info_label_artist), it.artist)
-    TrackInfoRow(stringResource(R.string.info_label_album), it.album)
+    // v1.5.80：艺术家 / 专辑两行做成可点——跳去艺术家分类里这位艺术家的页面、
+    // 专辑分类里这张专辑的页面。名字为空（没有归属）时不给点，避免跳到空页面。
+    // 跳转用的是 song 上的原始字段：艺术家页按 song.artist 精确分组、
+    // 专辑页按 song.albumId 过滤，和列表页进详情页走的是同一套键。
+    val artistName = song.artist.trim()
+    TrackInfoRow(
+        stringResource(R.string.info_label_artist),
+        it.artist,
+        onClick = if (onOpenArtist != null && artistName.isNotEmpty()) {
+            { onOpenArtist(artistName) }
+        } else null
+    )
+    val albumName = song.album.trim()
+    TrackInfoRow(
+        stringResource(R.string.info_label_album),
+        it.album,
+        onClick = if (onOpenAlbum != null && albumName.isNotEmpty()) {
+            { onOpenAlbum(song.albumId) }
+        } else null
+    )
     TrackInfoRow(stringResource(R.string.info_label_source), it.source)
     TrackInfoRow(stringResource(R.string.info_label_playcount), it.playCount.toString())
     TrackInfoRow(stringResource(R.string.info_label_duration), it.durationText)
@@ -2608,14 +2659,27 @@ private fun ColumnScope.TrackInfoRows(it: com.lianglei.nasmusic.data.TrackInfo) 
 }
 
 // v1.5.73-cold3：TrackInfoRow 的定义在改写 TrackInfoContent 时被一起删掉了，补回来（原来那一版）
+// v1.5.80：加了可选 onClick——传了就是可点的行（右侧多一个箭头、整行有涟漪），没传就是原来的纯文本行。
 @Composable
-private fun TrackInfoRow(label: String, value: String) {
+private fun TrackInfoRow(label: String, value: String, onClick: (() -> Unit)? = null) {
     Row(
-        Modifier.fillMaxWidth().padding(vertical = 10.dp),
+        Modifier.fillMaxWidth()
+            .then(
+                if (onClick != null) Modifier.clickable { onClick() } else Modifier
+            )
+            .padding(vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(label, color = Color.White.copy(alpha = 0.6f), fontSize = 14.sp, modifier = Modifier.width(76.dp))
         Text(value, color = Color.White, fontSize = 14.sp, modifier = Modifier.weight(1f))
+        if (onClick != null) {
+            Icon(
+                Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                contentDescription = null,
+                tint = Color.White.copy(alpha = 0.45f),
+                modifier = Modifier.size(18.dp)
+            )
+        }
     }
 }
 

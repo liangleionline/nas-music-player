@@ -194,7 +194,8 @@ fun HomeRoot() {
                 isWide = true
             )
             // v1.5.70：平板横屏也换成同一个控件（morph），播放页不再是另一个浮层
-            MorphPlayerHost()
+            // v1.5.80：把 nav 传进去——播放页「更多」面板里的艺术家 / 专辑要跳详情页
+            MorphPlayerHost(nav = nav)
         }
         return
     }
@@ -272,7 +273,7 @@ fun HomeRoot() {
     // v1.5.66（分支 feature/morph-player）：播放条与播放页是同一个控件——
     // 底边钉在屏幕底部的一个容器，高度随拖动长大，封面/标题在里面同比例长大；
     // 原来「播放条 + 独立播放页浮层」的两份实现在这个分支上不再参与手机布局。
-    MorphPlayerHost()
+    MorphPlayerHost(nav = nav)
     }
 }
 
