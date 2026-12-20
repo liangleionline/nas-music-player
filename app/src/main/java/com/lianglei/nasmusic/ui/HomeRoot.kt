@@ -81,6 +81,19 @@ import kotlin.math.abs
 
 data class DrawerEntry(val labelRes: Int, val icon: ImageVector, val tint: Color, val route: String)
 
+/**
+ * 系统状态栏的真实高度（px），取系统资源 `android:dimen/status_bar_height`。
+ *
+ * v1.5.83：首页的 ComposeView 嵌在 DrawerLayout 里（见 [HomeRoot]），这棵树实测拿到的
+ * `WindowInsets.statusBars` 是 0 —— CenterAlignedTopAppBar 按默认 inset 排版就等于零留白，
+ * 汉堡 / 标题 / 放大镜会压到状态栏的时间、电量上。拿不到 inset 时用这个系统值兜底。
+ */
+private fun systemStatusBarPx(context: Context): Int {
+    val res = context.resources
+    val id = res.getIdentifier("status_bar_height", "dimen", "android")
+    return if (id > 0) runCatching { res.getDimensionPixelSize(id) }.getOrDefault(0) else 0
+}
+
 /** 主入口（Salt Player 同款：歌曲/专辑/艺术家/文件夹/歌单 在左侧抽屉） */
 private val mainEntries = listOf(
     DrawerEntry(R.string.songs, Icons.Filled.MusicNote, Color(0xFF3CB371), "songs"),
@@ -318,6 +331,19 @@ private fun HomeContent(
     val drawerOpen by drawerOpenState
     val searchTrigger by searchTriggerState
 
+    // v1.5.83：顶栏自己补状态栏留白（不依赖顶栏内部的默认 inset）。
+    // 能读到窗口 inset 就用 inset（平板/竖屏/横屏都跟系统一致）；读不到（本页实测为 0）
+    // 就退回系统状态栏高度，保证汉堡 / 标题 / 放大镜始终落在状态栏下方。
+    val density = LocalDensity.current
+    val statusInsetPx = WindowInsets.statusBars.getTop(density)
+    val fallbackStatusBarPx = remember(context) { systemStatusBarPx(context) }
+    val topClearance = with(density) {
+        val px = if (statusInsetPx > 0) statusInsetPx else fallbackStatusBarPx
+        // 两道兜底都取不到时（极少数定制 ROM 没有 status_bar_height 资源）按 24dp 走：
+        // 宁可多留一点，也不能让三个控件再压回状态栏上
+        if (px > 0) px.toDp() else 24.dp
+    }
+
     val currentSource by SourceManager.current.collectAsStateWithLifecycle()
     val songs by SourceManager.songs.collectAsStateWithLifecycle()
     val loading by SourceManager.loading.collectAsStateWithLifecycle()
@@ -376,6 +402,10 @@ private fun HomeContent(
             // 顶栏始终显示：播放页/队列页是 Scaffold 之上的全屏浮层（见文件末尾），天然覆盖顶栏，
             // 不再用条件隐藏——否则点歌瞬间顶栏先消失、列表上跳
             CenterAlignedTopAppBar(
+                // v1.5.83：状态栏留白统一由上面这层 padding 负责，顶栏内部 inset 归零，
+                // 免得两处各补一次（本页 inset 读出来是 0 时也不至于完全没有留白）
+                modifier = Modifier.padding(top = topClearance),
+                windowInsets = WindowInsets(0, 0, 0, 0),
                 title = { Text(title, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis, fontSize = 18.sp) },
                 navigationIcon = {
                     // 平板横屏侧栏常驻：不再需要菜单按钮，只有详情页保留返回箭头

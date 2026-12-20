@@ -86,6 +86,7 @@ import com.lianglei.nasmusic.player.PlayerManager
 import com.lianglei.nasmusic.ui.screens.PlayerScreen
 import com.lianglei.nasmusic.ui.screens.TrackInfoSheet
 import com.lianglei.nasmusic.ui.screens.QueueScreen
+import com.lianglei.nasmusic.ui.screens.CommentsScreen
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -322,10 +323,17 @@ internal fun MorphPlayerHost(nav: NavHostController? = null) {
     // "再按一次退出"的 Toast，也退不出去；连按返回等于反复重排 1.5s，永远退不出去。
     // 现在只认"有进度 / 队列页开着"，播放条状态下返回键完全交还给首页。
     val backIntercept by remember {
-        derivedStateOf { PlayerPage.showQueue || PlayerPage.progress > 0.005f }
+        derivedStateOf {
+            PlayerPage.showQueue || PlayerPage.showComments || PlayerPage.progress > 0.005f
+        }
     }
     BackHandler(enabled = backIntercept) {
-        if (PlayerPage.showQueue) PlayerPage.showQueue = false else PlayerPage.close()
+        when {
+            // v1.5.81：评论页在最上面，返回键先收它
+            PlayerPage.showComments -> PlayerPage.closeComments()
+            PlayerPage.showQueue -> PlayerPage.showQueue = false
+            else -> PlayerPage.close()
+        }
     }
 
     val barColor = MaterialTheme.colorScheme.surface
@@ -446,7 +454,8 @@ internal fun MorphPlayerHost(nav: NavHostController? = null) {
                     var active = false
                     detectVerticalDragGestures(
                         onDragStart = { off ->
-                            active = !PlayerPage.showQueue
+                            // 队列页 / 评论页盖着的时候，竖向拖动不归播放页管
+                            active = !PlayerPage.showQueue && !PlayerPage.showComments
                             if (active) {
                                 PlayerPage.dragBegin(screenH)
                                 vt.resetTracking()
@@ -612,6 +621,10 @@ internal fun MorphPlayerHost(nav: NavHostController? = null) {
                         PlayerPage.close()
                         openAlbumPage(nav, albumId)
                     },
+                    // v1.5.81：评论行——评论页是播放页内的浮层，不收起播放页，返回键回来还是这首歌
+                    onOpenComments = { qqId ->
+                        PlayerPage.openComments(qqId, song.title, song.artist)
+                    },
                 )
             }
 
@@ -657,6 +670,26 @@ internal fun MorphPlayerHost(nav: NavHostController? = null) {
                 Modifier.fillMaxSize().graphicsLayer { translationY = queueSlide.value * size.height }
             ) {
                 QueueScreen(onClose = { PlayerPage.showQueue = false })
+            }
+        }
+
+        // 4) 评论页浮层（v1.5.81）：从右侧整屏滑入，盖在播放页上。
+        //    它属于播放页内部的一层，不是首页导航的目的地——所以返回键回到的是这首歌，不是列表页。
+        val commentsSlide = remember { Animatable(1f) }
+        LaunchedEffect(PlayerPage.showComments) {
+            if (PlayerPage.showComments) commentsSlide.animateTo(0f, tween(280))
+            else commentsSlide.animateTo(1f, tween(280))
+        }
+        if (PlayerPage.showComments || commentsSlide.value < 1f) {
+            Box(
+                Modifier.fillMaxSize().graphicsLayer { translationX = commentsSlide.value * size.width }
+            ) {
+                CommentsScreen(
+                    qqId = PlayerPage.commentQqId,
+                    songTitle = PlayerPage.commentSongTitle,
+                    songArtist = PlayerPage.commentSongArtist,
+                    onClose = { PlayerPage.closeComments() },
+                )
             }
         }
     }
