@@ -235,7 +235,9 @@ fun SongListScreen(
         }
     }
     Column(Modifier.fillMaxSize()) {
-        Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+        // v1.5.84：顶栏下面这块留白压缩。原来上下各 16dp，加上 32dp 的状态栏留白后，
+        // 列表上方空出一大片；改成上下各 2dp（整行 36dp），歌曲列表整体上提。
+        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
             // 左上角随机播放：点击即从当前列表（含搜索过滤后的结果）随机起播，并切到随机模式
             Box(
                 Modifier.size(32.dp).clickable { onShuffle(filtered) },
@@ -338,17 +340,20 @@ fun AlbumGridScreen(songs: List<Song>, onOpenAlbum: (Long) -> Unit) {
         sortAlbums(songs.groupBy { it.albumId }.entries.map { it.key to it.value }, sort.mode, sort.desc)
     }
     Column(Modifier.fillMaxSize()) {
-        Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+        // v1.5.84：与歌曲页统一——头一行改成上下各 2dp、按钮点击区 32dp（整行 36dp），
+        // 原来 16dp padding + 48dp IconButton 一共 80dp，专辑网格被压得很低
+        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("${albums.size}", fontWeight = FontWeight.Bold, fontSize = 16.sp)
             Spacer(Modifier.weight(1f))
-            IconButton(onClick = { showSortSheet = true }) {
-                Icon(Icons.Filled.Sort, stringResource(R.string.sort_title), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            // 排序按钮：32dp 点击区，与其它分类页一致
+            Box(Modifier.size(32.dp).clickable { showSortSheet = true }, contentAlignment = Alignment.Center) {
+                Icon(Icons.Filled.Sort, stringResource(R.string.sort_title), tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp))
             }
         }
         LazyVerticalGrid(
             // v1.5.57：按可用宽度自适应列数——手机仍是 2 列，平板横屏自动铺更多列，封面不再被拉得过大
             columns = GridCells.Adaptive(minSize = 168.dp),
-            contentPadding = PaddingValues(12.dp),
+            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
             modifier = Modifier.weight(1f)
         ) {
             items(albums) { (albumId, group) ->
@@ -394,11 +399,13 @@ fun ArtistListScreen(songs: List<Song>, onOpenArtist: (String) -> Unit) {
         if (sort.desc) sorted.reversed() else sorted
     }
     Column(Modifier.fillMaxSize()) {
-        Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+        // v1.5.84：与歌曲/专辑页统一——上下各 2dp、按钮点击区 32dp（整行 36dp）
+        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
             Text("${groups.size}", fontWeight = FontWeight.Bold, fontSize = 16.sp)
             Spacer(Modifier.weight(1f))
-            IconButton(onClick = { showSortSheet = true }) {
-                Icon(Icons.Filled.Sort, stringResource(R.string.sort_title), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            // 排序按钮：32dp 点击区，与歌曲页随机播放按钮同款，避免 48dp 把行撑高
+            Box(Modifier.size(32.dp).clickable { showSortSheet = true }, contentAlignment = Alignment.Center) {
+                Icon(Icons.Filled.Sort, stringResource(R.string.sort_title), tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp))
             }
         }
         LazyColumn(Modifier.weight(1f)) {
@@ -438,8 +445,9 @@ fun FolderListScreen(songs: List<Song>, onOpenFolder: (String) -> Unit) {
     val groups = songs.groupBy { it.folder }.entries.sortedBy { it.key }
     LazyColumn {
         item {
-            Card(Modifier.fillMaxWidth().padding(12.dp)) {
-                Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+            // v1.5.84：与其它分类页统一压缩顶部留白（12dp → 上 4dp），卡片内部 16dp → 12dp
+            Card(Modifier.fillMaxWidth().padding(start = 12.dp, end = 12.dp, top = 4.dp, bottom = 8.dp)) {
+                Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                     Icon(Icons.Filled.SdStorage, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
                     Spacer(Modifier.width(16.dp))
                     Column {
@@ -519,9 +527,9 @@ fun FolderBrowserScreen(
         sortSongs(rawSongs, sort.mode, sort.desc)
     }
     Column(Modifier.fillMaxSize()) {
-        // 路径面包屑 + 排序按钮：与歌曲/专辑/艺术家页统一——16dp 内边距的标题行 +
-        // 右侧标准 IconButton（默认 48dp 点击区、24dp 图标），图标右缩进与其它页面完全一致
-        Row(Modifier.fillMaxWidth().padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+        // 路径面包屑 + 排序按钮：与歌曲/专辑/艺术家页统一——16dp 左右内边距的标题行 +
+        // 右侧 IconButton（v1.5.84 起与其它页同款：32dp 点击区、20dp 图标、上下各 2dp）
+        Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
             Text(
                 if (currentSegs.isEmpty()) stringResource(R.string.folder) else currentSegs.joinToString(" / "),
                 fontWeight = FontWeight.Bold, fontSize = 15.sp, maxLines = 2,
@@ -529,8 +537,9 @@ fun FolderBrowserScreen(
             )
             Spacer(Modifier.width(8.dp))
             Text(stringResource(R.string.dir_count, children.size, curSongs.size), color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp)
-            IconButton(onClick = { showSortSheet = true }) {
-                Icon(Icons.Filled.Sort, stringResource(R.string.sort_title), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            // 排序按钮：32dp 点击区，与各分类页保持一致
+            Box(Modifier.size(32.dp).clickable { showSortSheet = true }, contentAlignment = Alignment.Center) {
+                Icon(Icons.Filled.Sort, stringResource(R.string.sort_title), tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp))
             }
         }
         LazyColumn(Modifier.fillMaxSize()) {
@@ -633,7 +642,8 @@ fun PlaylistScreen(
     loading: Boolean = false,
     onOpenPlaylist: (String) -> Unit = {}
 ) {
-    Column(Modifier.fillMaxSize().padding(16.dp)) {
+    // v1.5.84：与其它分类页统一压缩顶部留白（上 16dp → 2dp，左右/底部保持 16dp）
+    Column(Modifier.fillMaxSize().padding(start = 16.dp, end = 16.dp, top = 2.dp, bottom = 16.dp)) {
         if (playlists.isEmpty()) {
             // v1.5.11：正在拉歌单时显示加载中，只有确认"服务器上没有歌单"才显示暂无歌单
             // （旧版不管在不在加载都报"暂无歌单"，于是打开时闪一下空页、过一会歌单又冒出来）
