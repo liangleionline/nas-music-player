@@ -198,6 +198,25 @@ class FnOsClient private constructor(
         val dir = path.substringBeforeLast('/', "")
         val name = path.substringAfterLast('/')
 
+        // ⓪ 先确认这个账号真的看得到这首歌：看不到就说明它对目录没权限（或文件已不在），
+        //    不能发删除请求，否则 NAS 只回一个没人听的失败帧，界面容易误报成功。
+        val visible = waitVisible(key, dir, name, attempts = 3)
+        when (visible) {
+            true -> log("权限预检：目录「$dir」里能看到「$name」")
+            false -> {
+                log("权限预检：目录能看到，但里面没有这首歌")
+                return DeleteOutcome.Failed(4100, "NAS 该目录里已经找不到这个文件（可能已被删除或改名）")
+            }
+            null -> {
+                log("权限预检：列不出目录「$dir」（errno=${lastLsErrno}），判定当前账号没权限")
+                return DeleteOutcome.Failed(
+                    if (lastLsErrno != 0) lastLsErrno else 4101,
+                    "当前 NAS 账号（uid=$uid${if (admin) "，管理员" else ""}）看不到这首歌所在的目录，" +
+                        "没有删除权限。它可能属于别的账号（如管理员），请改用有权限的账号登录后再删。"
+                )
+            }
+        }
+
         val reqid = newReqId()
         val payload = JSONObject().apply {
             put("req", "file.rm")
@@ -217,70 +236,114 @@ class FnOsClient private constructor(
         val ackDeadline = System.currentTimeMillis() + 15_000
         while (System.currentTimeMillis() < ackDeadline) {
             val frame = pollFrame(ackDeadline - System.currentTimeMillis()) ?: break
-            val info = frame.optJSONObject("taskInfo")
-            val infoReqid = info?.optString("reqid", "") ?: ""
-            val echoReqid = frame.optString("reqid", "")
-            val mine = infoReqid == reqid || echoReqid == reqid
-            if (!mine && (infoReqid.isNotEmpty() || echoReqid.isNotEmpty())) {
-                log("忽略与本次删除无关的帧：${redact(frame.toString())}")
-                continue
+            when (val v = classifyRmFrame(frame, reqid)) {
+                is RmVerdict.Ok -> {
+                    log("file.rm 同步返回成功")
+                    return DeleteOutcome.Success
+                }
+                is RmVerdict.Bad -> {
+                    log("file.rm 失败：errno=${v.errno} ${v.message}")
+                    return DeleteOutcome.Failed(v.errno, v.message)
+                }
+                is RmVerdict.Accepted -> {
+                    taskId = v.taskId
+                    log("file.rm 已受理为后台任务 taskId=「$taskId」")
+                    break
+                }
+                is RmVerdict.Ignore -> Unit
             }
-            val result = frame.optString("result", "")
-            val errno = frame.optInt("errno", 0)
-            val msg = frame.optString("msg", "").ifEmpty { frame.optString("errmsg", "") }
-            if (result == "fail" || errno != 0) {
-                log("file.rm 直接失败：result=$result errno=$errno msg=$msg")
-                return DeleteOutcome.Failed(errno, humanError(errno, msg))
-            }
-            if (result == "succ") {
-                log("file.rm 同步返回成功")
-                return DeleteOutcome.Success
-            }
-            if (mine && info != null) {
-                taskId = info.optString("taskId", "")
-                log("file.rm 已受理为后台任务 taskId=「$taskId」")
-                break
-            }
-            log("暂不认识的帧，继续等受理：${redact(frame.toString())}")
         }
         if (taskId.isNullOrEmpty()) {
             log("15 秒内没拿到删除任务号")
             return DeleteOutcome.Failed(0, "NAS 没有确认这次删除请求（15 秒超时），详见日志")
         }
 
-        // ② 核对：父目录里这个名字消失 = 删除成功
-        var checked = false
-        val verifyDeadline = System.currentTimeMillis() + 12_000
-        var lastNote = "未取到目录列表"
+        // ② 等结果 + 核对：任务受理后服务端还会推一条带同一 reqid 的 succ/fail
+        //    （没权限时就是 {"errno":4352,"result":"fail"}），同时盯目录里这首歌是否消失。
+        val verifyDeadline = System.currentTimeMillis() + 15_000
+        var lastNote = "还没核对上"
         while (System.currentTimeMillis() < verifyDeadline) {
-            val ls = listDir(key, dir)
-            if (ls == null) {
-                lastNote = "file.ls 没有返回可用列表"
-                log("核对：$lastNote")
-            } else {
-                checked = true
-                val still = deepContainsString(ls, name)
-                log("核对：目录「$dir」里${if (still) "仍有" else "已没有"}「$name」")
-                if (!still) return DeleteOutcome.Success
-                lastNote = "文件仍在目录里"
+            // 先处理可能已经到达的结果帧（它们不会带 taskInfo，容易被漏掉）
+            val frame = pollFrame(400)
+            if (frame != null) {
+                when (val v = classifyRmFrame(frame, reqid)) {
+                    is RmVerdict.Ok -> {
+                        log("file.rm 任务完成后返回成功")
+                        return DeleteOutcome.Success
+                    }
+                    is RmVerdict.Bad -> {
+                        log("file.rm 任务失败：errno=${v.errno} ${v.message}")
+                        return DeleteOutcome.Failed(v.errno, v.message)
+                    }
+                    else -> Unit
+                }
             }
-            runCatching { Thread.sleep(700) }
+            val nowVisible = waitVisible(key, dir, name, attempts = 1)
+            when (nowVisible) {
+                false -> {
+                    log("核对：目录里已经没有「$name」→ 删除成功")
+                    return DeleteOutcome.Success
+                }
+                true -> lastNote = "文件仍在目录里"
+                null -> lastNote = "列不出目录（errno=$lastLsErrno）"
+            }
         }
-        log("核对结束：checked=$checked lastNote=$lastNote")
-        return if (!checked) {
-            // 拿不到目录列表就无法断言失败：任务已受理，按成功处理，日志里留痕
-            log("无法核对，按任务已受理处理")
-            DeleteOutcome.Success
-        } else {
-            DeleteOutcome.Failed(
-                0,
-                "NAS 已受理删除任务，但 12 秒后这首歌仍在原目录（可能权限不足、文件被占用，或需要刷新）"
-            )
-        }
+        log("核对超时：$lastNote")
+        return DeleteOutcome.Failed(
+            if (lastLsErrno != 0) lastLsErrno else 0,
+            "NAS 已受理删除任务，但 15 秒后这首歌仍在原目录（$lastNote），请稍后刷新确认"
+        )
     }
 
+    /** file.rm 帧分类 */
+    private sealed class RmVerdict {
+        object Ok : RmVerdict()
+        data class Bad(val errno: Int, val message: String) : RmVerdict()
+        data class Accepted(val taskId: String) : RmVerdict()
+        object Ignore : RmVerdict()
+    }
+
+    private fun classifyRmFrame(frame: JSONObject, reqid: String): RmVerdict {
+        val info = frame.optJSONObject("taskInfo")
+        val infoReqid = info?.optString("reqid", "") ?: ""
+        val echoReqid = frame.optString("reqid", "")
+        val mine = infoReqid == reqid || echoReqid == reqid
+        if (!mine && (infoReqid.isNotEmpty() || echoReqid.isNotEmpty())) {
+            log("忽略与本次删除无关的帧：${redact(frame.toString())}")
+            return RmVerdict.Ignore
+        }
+        val result = frame.optString("result", "")
+        val errno = frame.optInt("errno", 0)
+        val msg = frame.optString("msg", "").ifEmpty { frame.optString("errmsg", "") }
+        if (result == "fail" || errno != 0) return RmVerdict.Bad(errno, humanError(errno, msg))
+        if (result == "succ") return RmVerdict.Ok
+        if (mine && info != null) {
+            val id = info.optString("taskId", "")
+            if (id.isNotEmpty()) return RmVerdict.Accepted(id)
+        }
+        log("暂不认识的帧：${redact(frame.toString())}")
+        return RmVerdict.Ignore
+    }
+
+    /**
+     * 这个账号能不能在 [dir] 里看到 [name]。
+     * true=看得到；false=目录列出来了但没这个文件；null=列不出目录（多半没权限，或网络问题）。
+     * 结果同时把 file.ls 的 errno 记到 [lastLsErrno] 里。
+     */
+    private fun waitVisible(key: ByteArray, dir: String, name: String, attempts: Int): Boolean? {
+        repeat(attempts) {
+            val ls = listDir(key, dir)
+            if (ls != null) return deepContainsString(ls, name)
+            runCatching { Thread.sleep(300) }
+        }
+        return null
+    }
+
+    /** 最近一次 file.ls 的 errno（0 表示没有错误码） */
+    private var lastLsErrno: Int = 0
+
     /** 列一个目录（file.ls 是同步接口）；拿不到可用结果返回 null */
-    private fun listDir(key: ByteArray, dir: String): JSONObject? {
+    private fun listDir(key: ByteArray, dir: String, timeoutMs: Long = 4_000): JSONObject? {
         val reqid = newReqId()
         val payload = JSONObject().apply {
             put("req", "file.ls")
@@ -288,7 +351,7 @@ class FnOsClient private constructor(
             if (dir.isNotEmpty()) put("path", dir)
         }
         if (!sendSigned(key, payload.toString())) return null
-        val deadline = System.currentTimeMillis() + 10_000
+        val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
             val resp = pollFrame(deadline - System.currentTimeMillis()) ?: return null
             if (resp.optString("sysNotify").isNotEmpty()) continue
@@ -298,6 +361,7 @@ class FnOsClient private constructor(
             val errno = resp.optInt("errno", 0)
             // 注意：file.ls 成功时**不带 result 字段**，直接回 {"files":[...],"uver":...,"reqid":...}
             if (result == "fail" || errno != 0) {
+                lastLsErrno = errno
                 log("file.ls 失败：result=$result errno=$errno")
                 return null
             }
@@ -305,6 +369,7 @@ class FnOsClient private constructor(
                 log("file.ls 返回里没有 files 字段：${redact(resp.toString())}")
                 return null
             }
+            lastLsErrno = 0
             return resp
         }
         return null
@@ -502,6 +567,7 @@ class FnOsClient private constructor(
             4208 -> "登录状态已失效，请重新登录 NAS 账号"
             4352, 4353 -> "权限不足：该 NAS 账号对这首歌曲所在目录没有写权限"
             4100 -> "文件不存在（可能已经在别处被删掉或移动）"
+            4101 -> "看不到这个文件/目录（没有访问权限，或路径不存在）"
             4121 -> "文件系统是只读的，无法删除"
             65534 -> "请求签名校验失败（NAS 与 App 的密钥不同步，重试一次通常可恢复）"
             else -> if (raw.isNotEmpty()) "NAS 返回错误 $errno：$raw" else "NAS 返回错误 $errno"

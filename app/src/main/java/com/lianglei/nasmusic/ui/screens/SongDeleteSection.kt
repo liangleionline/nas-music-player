@@ -63,6 +63,8 @@ internal fun SongDeleteSection(song: Song, ctx: Context, onDeleted: () -> Unit) 
     val scope = rememberCoroutineScope()
     var step by remember(song.id) { mutableStateOf<DeleteStep>(DeleteStep.Idle) }
     var errorText by remember(song.id) { mutableStateOf("") }
+    /** 失败时的 errno，用来决定是不是要引导"换个有权限的账号" */
+    var errorErrno by remember(song.id) { mutableStateOf(0) }
     var busyText by remember(song.id) { mutableStateOf("") }
     var loginUser by remember(song.id) { mutableStateOf(NasAccountStore.prefillUser()) }
     var loginPwd by remember(song.id) { mutableStateOf("") }
@@ -157,6 +159,7 @@ internal fun SongDeleteSection(song: Song, ctx: Context, onDeleted: () -> Unit) 
 
     fun startDelete() {
         // 每次点按钮开一个新日志文件：Download/NASMusic/delete-yyyyMMdd-HHmmss.log
+        errorErrno = 0
         val logPath = DeleteLogger.start(ctx)
         DeleteLogger.log("ui", "点击【永久删除】id=${song.id} 标题「${song.title}」艺术家「${song.artist}」")
         DeleteLogger.log("ui", "专辑「${song.album}」目录「${song.folder}」")
@@ -209,6 +212,12 @@ internal fun SongDeleteSection(song: Song, ctx: Context, onDeleted: () -> Unit) 
                     DeleteLogger.log("ui", "NAS 删除失败，弹错误框：errno=${r.errno} ${r.message}")
                     closeSession()
                     errorText = r.message
+                    errorErrno = r.errno
+                    // 权限类失败：把记住的账号清掉，下次别再用同一个人硬试
+                    if (r.errno == 4352 || r.errno == 4353 || r.errno == 4101) {
+                        DeleteLogger.log("ui", "权限不足，清除已保存的 NAS 账号，改为提示换账号")
+                        NasAccountStore.clear()
+                    }
                     step = DeleteStep.Error
                 }
             }
@@ -489,31 +498,55 @@ internal fun SongDeleteSection(song: Song, ctx: Context, onDeleted: () -> Unit) 
             confirmButton = {}
         )
 
-        is DeleteStep.Error -> AlertDialog(
-            onDismissRequest = { step = DeleteStep.Idle },
-            title = { Text(stringResource(R.string.delete_failed_title)) },
-            text = {
-                Column {
-                    Text(errorText)
-                    val logPath = DeleteLogger.currentDisplayPath
-                    if (logPath != null) {
-                        Spacer(Modifier.height(10.dp))
-                        Text(
-                            "详细日志：$logPath",
-                            fontSize = 11.sp,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
+        is DeleteStep.Error -> {
+            val needsRelogin = errorErrno == 4352 || errorErrno == 4353 || errorErrno == 4101
+            AlertDialog(
+                onDismissRequest = { step = DeleteStep.Idle },
+                title = { Text(stringResource(R.string.delete_failed_title)) },
+                text = {
+                    Column {
+                        Text(errorText)
+                        val logPath = DeleteLogger.currentDisplayPath
+                        if (logPath != null) {
+                            Spacer(Modifier.height(10.dp))
+                            Text(
+                                "详细日志：$logPath",
+                                fontSize = 11.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    DeleteLogger.log("ui", "关闭失败提示，本轮日志收尾")
-                    DeleteLogger.finish()
-                    step = DeleteStep.Idle
-                }) { Text(stringResource(R.string.ok)) }
-            }
-        )
+                },
+                confirmButton = {
+                    if (needsRelogin) {
+                        TextButton(onClick = {
+                            DeleteLogger.log("ui", "权限不足 → 用户选择换一个有权限的 NAS 账号")
+                            NasAccountStore.clear()
+                            loginUser = NasAccountStore.prefillUser()
+                            loginPwd = ""
+                            loginError = "上一账号没有删除权限，请输入有权限的账号（如 NAS 管理员）"
+                            errorErrno = 0
+                            step = DeleteStep.NasLogin
+                        }) { Text("换个账号") }
+                    } else {
+                        TextButton(onClick = {
+                            DeleteLogger.log("ui", "关闭失败提示，本轮日志收尾")
+                            DeleteLogger.finish()
+                            step = DeleteStep.Idle
+                        }) { Text(stringResource(R.string.ok)) }
+                    }
+                },
+                dismissButton = if (needsRelogin) {
+                    {
+                        TextButton(onClick = {
+                            DeleteLogger.finish()
+                            errorErrno = 0
+                            step = DeleteStep.Idle
+                        }) { Text(stringResource(R.string.cancel)) }
+                    }
+                } else null
+            )
+        }
 
         is DeleteStep.RefreshBlocked -> {
             // 实时进度：和"扫描音乐"那个对话框一个感觉，数字一路往上跳
