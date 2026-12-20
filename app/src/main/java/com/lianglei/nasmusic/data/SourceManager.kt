@@ -175,6 +175,8 @@ object SourceManager {
                     put("fileSize", s.fileSize); put("format", s.format)
                     put("addedAt", s.addedAt); put("albumAddedAt", s.albumAddedAt)
                     put("discNo", s.discNo); put("trackNo", s.trackNo)
+                    // v1.5.74：绝对路径要随缓存一起存，否则冷启动后"永久删除"没路径可用
+                    put("nasPath", s.nasPath)
                 })
             }
             f.writeText(arr.toString())
@@ -205,7 +207,8 @@ object SourceManager {
                     sampleRate = o.optInt("sampleRate"), fileSize = o.optLong("fileSize"),
                     format = o.optString("format"),
                     addedAt = o.optLong("addedAt"), albumAddedAt = o.optLong("albumAddedAt"),
-                    discNo = o.optInt("discNo"), trackNo = o.optInt("trackNo")
+                    discNo = o.optInt("discNo"), trackNo = o.optInt("trackNo"),
+                    nasPath = o.optString("nasPath", "")
                 ))
             }
             feiniuCache = list
@@ -250,7 +253,12 @@ object SourceManager {
         }
     }
 
-    suspend fun refreshFeiniu(onProgress: (String) -> Unit = {}, force: Boolean = false) {
+    suspend fun refreshFeiniu(
+        onProgress: (String) -> Unit = {},
+        force: Boolean = false,
+        /* v1.5.74：结构化进度（已加载/总数），供"正在全量更新歌曲"对话框显示 xxx/xxx 首 */
+        onCounts: (Int, Int) -> Unit = { _, _ -> }
+    ) {
         if (!_fnConnected.value) {
             return
         }
@@ -301,7 +309,7 @@ object SourceManager {
             }.onFailure { ScanLog.line("歌单请求失败：${it.javaClass.simpleName}: ${it.message}") }
             _playlistsLoading.value = false
 
-            val scan = FnApi.fetchAllTracks(onProgress) { ScanLog.line(it) }
+            val scan = FnApi.fetchAllTracks(onProgress, { ScanLog.line(it) }, onCounts)
             feiniuCache = scan.songs
             _songs.value = feiniuCache
             if (scan.complete) {
@@ -347,8 +355,49 @@ object SourceManager {
         refreshFeiniu(onProgress, force = true)
     }
 
-    private val playlistCache = mutableMapOf<String, List<Song>>()
+    /**
+     * v1.5.74：老缓存里没有 nasPath（1.5.73 及以前只存了相对路径）时，
+     * 删除流程会去服务器定位一次真实路径，拿到后回填缓存，下次就不用再查。
+     */
+    fun updateNasPath(id: Long, path: String) {
+        if (path.isEmpty()) return
+        var changed = false
+        feiniuCache = feiniuCache.map {
+            if (it.id == id && it.nasPath != path) {
+                changed = true
+                it.copy(nasPath = path)
+            } else it
+        }
+        if (changed) {
+            saveFeiniuCache()
+            if (_current.value == MusicSource.FEINIU) _songs.value = feiniuCache
+        }
+    }
 
+    /**
+     * v1.5.74：歌曲被删除后立刻从本地曲库缓存里摘掉（不联网）。
+     *
+     * 飞牛音乐不会因为文件被删而自动刷新曲库，App 这边必须自己先"就地删掉"：
+     * 曲库列表、磁盘缓存文件、歌单里缓存的曲目都同步过滤，用户立刻看到这首歌消失；
+     * 等下次后台静默全量刷新再从 NAS 拉一遍权威数据。
+     */
+    fun removeSong(id: Long) {
+        val before = feiniuCache.size
+        feiniuCache = feiniuCache.filterNot { it.id == id }
+        localCache = localCache.filterNot { it.id == id }
+        if (before != feiniuCache.size) saveFeiniuCache()
+        // 歌单缓存（内存）同样摘掉，避免"歌单详情里还点得到已删除的歌"
+        playlistCache.keys.toList().forEach { k ->
+            val list = playlistCache[k] ?: return@forEach
+            if (list.any { it.id == id }) playlistCache[k] = list.filterNot { it.id == id }
+        }
+        _songs.value = when (_current.value) {
+            MusicSource.LOCAL -> localCache
+            MusicSource.FEINIU -> feiniuCache
+        }
+    }
+
+    private val playlistCache = mutableMapOf<String, List<Song>>()
     suspend fun fetchPlaylistTracks(playlistGuid: String): List<Song> {
         playlistCache[playlistGuid]?.let {
             return it

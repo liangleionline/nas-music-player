@@ -70,6 +70,8 @@ fun FeiniuLoginScreen(
                 prefs.edit().putStringSet("history", history.toSet()).apply()
 
                 logLines.add(context.getString(R.string.fn_success_fetching))
+                // v1.5.74：记住本次登录的音乐账号密码（仅内存），删除歌曲时先拿它试连 fnOS 系统
+                com.lianglei.nasmusic.data.NasAccountStore.rememberMusicLogin(username.trim(), password)
                 SourceManager.setFnConnected(host.trim(), username.trim())
                 SourceManager.switchTo(MusicSource.FEINIU)
                 SourceManager.refreshFeiniuForce { msg ->

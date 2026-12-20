@@ -118,7 +118,11 @@ object FnApi {
      */
     suspend fun fetchAllTracks(
         onProgress: (String) -> Unit = {},
-        onLog: (String) -> Unit = {}
+        onLog: (String) -> Unit = {},
+        /* v1.5.74：结构化进度（已加载首数 / 曲库总首数）。删除歌曲时若正在全量刷新，
+           要像扫描对话框一样显示"当前已更新 xxx/xxx 首"——解析 onProgress 里的中文
+           文案太脆，这里直接给两个整数。 */
+        onCounts: (Int, Int) -> Unit = { _, _ -> }
     ): TrackScan = withContext(Dispatchers.IO) {
         onProgress("开始连接飞牛音乐服务器...")
         onLog("开始拉取曲库：baseUrl=$baseUrl")
@@ -210,9 +214,11 @@ object FnApi {
                 } ?: continue
                 songs.add(s)
                 if (i % 20 == 0) onProgress("已加载 ${songs.size} 首: ${s.title} - ${s.artist}")
+                if (songs.size % 20 == 0) onCounts(songs.size, total)
             }
             cursor += arr.length()
             data.optInt("total", 0).takeIf { it > 0 }?.let { total = it }
+            onCounts(songs.size, total)
             onProgress("第 $page 页完成，共 ${songs.size}/$total 首")
             if (arr.length() < size) break        // 最后一页
         }
@@ -289,6 +295,7 @@ object FnApi {
         val duration = t.optLong("duration", 0)
         val coverId = t.optString("coverId", "")
         val path = extractTrackPath(t)
+        val absPath = extractTrackAbsPath(t)
         val spec = t.optJSONObject("audioSpec")
         val isFlac = spec?.optString("code", "")?.contains("flac", true) == true ||
                 spec?.optString("format", "")?.contains("flac", true) == true
@@ -314,7 +321,8 @@ object FnApi {
             albumAddedAt = albumAddedAt,
             // 碟号 / 音轨号：服务端入库时已解析好标签（真实响应里可能为 null → optInt 取 0）
             discNo = t.optInt("discNo", 0),
-            trackNo = t.optInt("trackNo", 0)
+            trackNo = t.optInt("trackNo", 0),
+            nasPath = absPath
         )
     }
 
@@ -324,14 +332,22 @@ object FnApi {
      * 命中后统一剥离 NAS 系统前缀（/vol1/{用户}/Resources/Media/Music/），
      * 让文件夹树直接以音乐库内的分类目录为根。返回空串表示服务器未提供路径。 */
     private fun extractTrackPath(t: JSONObject): String {
+        val abs = extractTrackAbsPath(t)
+        return if (abs.isEmpty()) "" else relPathOf(abs)
+    }
+
+    /** v1.5.74：与 [extractTrackPath] 同一套探测顺序，但**保留绝对路径**（不剥系统前缀）。
+     *  "永久删除"要把 `audioSpec.path` 原样交给 fnOS 的 file.rm（它要的是 vol1/1000/... 这种
+     *  带存储卷和用户 id 的路径，剥掉前缀就删不到了）。 */
+    private fun extractTrackAbsPath(t: JSONObject): String {
         // ① audioSpec.path
         val spec = t.optJSONObject("audioSpec")
         val specPath = spec?.optString("path", "")?.trim()
-        if (!specPath.isNullOrEmpty()) return relPathOf(specPath)
+        if (!specPath.isNullOrEmpty()) return specPath
         // ② 常见字段名
         for (k in listOf("path", "relativePath", "sourcePath", "filePath", "audioPath", "dirPath")) {
             val v = t.optString(k, "").trim()
-            if (v.isNotEmpty()) return relPathOf(v)
+            if (v.isNotEmpty()) return v
         }
         // ③ 扫描所有字段值：字符串且含 '/'、非 URL、非时间戳/编号
         for (k in t.keys().asSequence().toList()) {
@@ -339,7 +355,7 @@ object FnApi {
             if (v is String) {
                 val s = v.trim()
                 if (s.contains("/") && !s.startsWith("http") && !s.startsWith("ftp") && s.length in 5..500) {
-                    return relPathOf(s)
+                    return s
                 }
             }
         }
@@ -350,9 +366,7 @@ object FnApi {
             val hostless = noQuery.substringAfter("://", "")
             if (hostless.isNotEmpty()) {
                 val pathPart = hostless.substringAfter("/", "")
-                if (pathPart.isNotEmpty()) {
-                    return "/$pathPart"
-                }
+                if (pathPart.isNotEmpty()) return "/$pathPart"
             }
         }
         return ""
@@ -387,6 +401,21 @@ object FnApi {
     }
 
     fun coverUrl(coverId: String): String = "$baseUrl/static/cover?coverId=$coverId"
+
+    /**
+     * v1.5.74：fnOS **系统** WebSocket 地址（文件删除等系统级接口不在音乐服务里）。
+     *
+     * 音乐服务是 `<scheme>://<host>:<port>/music/api/v1`，系统通道在同一台 NAS 的
+     * `<ws|wss>://<host>:<port>/websocket?type=main`（见社区协议文档 fnnas-api）。
+     * 反向代理只透传了 /music 的情况这里连不上，删除会报"网络故障/连不上"，属预期。
+     */
+    fun systemWsUrl(): String = runCatching {
+        val uri = java.net.URI(baseUrl)
+        val scheme = if (uri.scheme.equals("https", true)) "wss" else "ws"
+        val host = uri.host ?: return ""
+        val port = if (uri.port > 0) uri.port else DEFAULT_PORT
+        "$scheme://$host:$port/websocket?type=main"
+    }.getOrDefault("")
 
     suspend fun fetchPlaylistTracks(playlistGuid: String): List<Song> = withContext(Dispatchers.IO) {
         val list = mutableListOf<Song>()

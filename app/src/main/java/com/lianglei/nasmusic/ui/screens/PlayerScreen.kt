@@ -2503,8 +2503,35 @@ internal fun TrackInfoSheet(song: Song, ctx: android.content.Context, onDismiss:
                     .background(Color.Black)
                     .clickable(interactionSource = remember { MutableInteractionSource() }, indication = null) { dismiss() }
             )
-            // 面板：高度 = 内容自然高度，弹起/跟手/收起只改合成位移（translationY），
-            // 排版只做一次。量到高度之前先停在屏下（translationY=screenH），不闪。
+            // 面板：高度 = 内容自然高度（最多 92% 屏高），弹起/跟手/收起只改合成位移（translationY）。
+            // v1.5.75：信息行改成内部滚动 + 底部按钮固定，长标题/长目录再也不会把
+            // 【永久删除】挤扁挤没；内容不需要滚动时，整块面板依旧可以拖着收起。
+            val infoScroll = rememberScrollState()
+            val canScroll = infoScroll.maxValue > 0
+            // 面板拖拽手势（往下拖过屏高 1/8 松手即收起）
+            fun sheetDrag(): Modifier = Modifier.pointerInput(screenH) {
+                var dragStart = 0f
+                detectVerticalDragGestures(
+                    onDragStart = {
+                        sheetJob?.cancel()
+                        dragStart = sheetH.value
+                    },
+                    onVerticalDrag = { _, dy ->
+                        val target = (sheetH.value - dy)
+                            .coerceIn(0f, panelHState.value.coerceAtLeast(1f))
+                        scope.launch { sheetH.snapTo(target) }
+                    },
+                    onDragEnd = {
+                        if (dismissing) return@detectVerticalDragGestures
+                        val down = dragStart - sheetH.value // 手指净往下挪了多少 px
+                        if (down >= screenH * closeFraction) dismiss()
+                        else animateSheet(panelHState.value, 200f)
+                    },
+                    onDragCancel = {
+                        if (!dismissing) animateSheet(panelHState.value, 200f)
+                    }
+                )
+            }
             Surface(
                 Modifier.align(Alignment.BottomCenter)
                     .fillMaxWidth()
@@ -2517,53 +2544,56 @@ internal fun TrackInfoSheet(song: Song, ctx: android.content.Context, onDismiss:
                         translationY = if (panelH > 1f) panelH - sheetH.value else screenH
                     }
                     .clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp))
-                    .pointerInput(screenH) {
-                        var dragStart = 0f
-                        detectVerticalDragGestures(
-                            onDragStart = {
-                                sheetJob?.cancel()
-                                dragStart = sheetH.value
-                            },
-                            onVerticalDrag = { _, dy ->
-                                val target = (sheetH.value - dy)
-                                    .coerceIn(0f, panelHState.value.coerceAtLeast(1f))
-                                scope.launch { sheetH.snapTo(target) }
-                            },
-                            onDragEnd = {
-                                if (dismissing) return@detectVerticalDragGestures
-                                val down = dragStart - sheetH.value // 手指净往下挪了多少 px
-                                if (down >= screenH * closeFraction) dismiss()
-                                else animateSheet(panelHState.value, 200f)
-                            },
-                            onDragCancel = {
-                                if (!dismissing) animateSheet(panelHState.value, 200f)
-                            }
-                        )
-                    },
+                    // 内容可滚动时整块不吃手势（否则想滚信息就变成拖面板），
+                    // 收起手势保留在顶部把手/标题那一条上
+                    .then(if (canScroll) Modifier else sheetDrag()),
                 color = Color(0xFF26282F),
                 shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)
             ) {
-                Column(Modifier.fillMaxWidth().padding(start = 24.dp, end = 24.dp, top = 14.dp, bottom = 32.dp)) {
-                    TrackInfoContent(info ?: placeholder)
+                Column(Modifier.fillMaxWidth()) {
+                    // 顶部：拖拽把手 + 标题（固定不滚动，永远可拖）
+                    Column(
+                        Modifier.fillMaxWidth()
+                            .then(if (canScroll) sheetDrag() else Modifier)
+                            .padding(start = 24.dp, end = 24.dp, top = 14.dp)
+                    ) {
+                        Box(
+                            Modifier.align(Alignment.CenterHorizontally)
+                                .width(36.dp).height(4.dp)
+                                .clip(RoundedCornerShape(2.dp))
+                                .background(Color.White.copy(alpha = 0.3f))
+                        )
+                        Spacer(Modifier.height(18.dp))
+                        Text(
+                            stringResource(R.string.track_info_title),
+                            color = Color.White,
+                            fontSize = 17.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    // 中间：信息行。内容超出时在剩余高度里滚动，绝不往下挤按钮
+                    Column(
+                        Modifier.fillMaxWidth()
+                            .weight(1f, fill = false)
+                            .verticalScroll(infoScroll)
+                            .padding(start = 24.dp, end = 24.dp, top = 8.dp)
+                    ) {
+                        TrackInfoRows(info ?: placeholder)
+                    }
+                    // 底部：固定在这里的【永久删除】（红底白字）
+                    Column(Modifier.fillMaxWidth().padding(start = 24.dp, end = 24.dp)) {
+                        SongDeleteSection(song = song, ctx = ctx, onDeleted = { dismiss() })
+                    }
+                    Spacer(Modifier.height(24.dp))
                 }
             }
         }
     }
 }
 
-/** 弹窗内容；需在 ColumnScope 内调用（内容用了 align） */
+/** 弹窗里的信息行（标题/艺术家/…/所在目录）。放在可滚动容器里，需为 ColumnScope */
 @Composable
-private fun ColumnScope.TrackInfoContent(it: com.lianglei.nasmusic.data.TrackInfo) {
-    // 拖拽把手
-    Box(
-        Modifier.align(Alignment.CenterHorizontally)
-            .width(36.dp).height(4.dp)
-            .clip(RoundedCornerShape(2.dp))
-            .background(Color.White.copy(alpha = 0.3f))
-    )
-    Spacer(Modifier.height(18.dp))
-    Text(stringResource(R.string.track_info_title), color = Color.White, fontSize = 17.sp, fontWeight = FontWeight.Bold)
-    Spacer(Modifier.height(8.dp))
+private fun ColumnScope.TrackInfoRows(it: com.lianglei.nasmusic.data.TrackInfo) {
     TrackInfoRow(stringResource(R.string.info_label_title), it.title)
     TrackInfoRow(stringResource(R.string.info_label_artist), it.artist)
     TrackInfoRow(stringResource(R.string.info_label_album), it.album)

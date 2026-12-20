@@ -21,7 +21,12 @@ data class Song(
     val addedAt: Long = 0,      // 入库时间（飞牛 track.createdAt，秒级 Unix 时间戳；本地无此值）
     val albumAddedAt: Long = 0, // 专辑入库时间（飞牛 album.createdAt，秒级 Unix 时间戳）
     val discNo: Int = 0,        // 光盘编号（飞牛 track.discNo；本地标签懒读，0 = 无）
-    val trackNo: Int = 0        // 音轨编号（飞牛 track.trackNo；本地标签懒读，0 = 无）
+    val trackNo: Int = 0,       // 音轨编号（飞牛 track.trackNo；本地标签懒读，0 = 无）
+    /* v1.5.74：NAS 上的真实绝对路径（飞牛 audioSpec.path 原样，形如
+       /vol1/1000/Resources/Media/Music/1.中文/歌.mp3）。
+       folder 只存剥掉系统前缀后的音乐库相对路径，拼不回 vol1/<uid> 前缀，
+       所以"永久删除"必须单独保存这一份绝对路径。本地歌曲为空。 */
+    val nasPath: String = ""
 ) {
     val mediaUri: Uri
         get() = if (data.startsWith("http://") || data.startsWith("https://")) {
