@@ -14,7 +14,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -32,11 +31,11 @@ fun QueueScreen(onClose: () -> Unit = {}) {
     val idx by PlayerManager.currentIndex.collectAsStateWithLifecycle()
     val current = queue.getOrNull(idx)
 
-    val bg = Brush.verticalGradient(listOf(Color(0xFF8B6914), Color(0xFF6B4E1A), Color(0xFF4A3728)))
-
+    // v1.6.1：这一页不再自带底色——背后是播放页那套烟雾 + 一层毛玻璃，由 MorphPlayerHost 铺。
+    // 这里只负责内容，自己再铺一层实色就把玻璃挡死了。
     // 根容器拦截已上移到 HomeRoot 浮层（条件拦截：显示时拦截、隐藏时不拦截）
     Column(
-        Modifier.fillMaxSize().background(bg).systemBarsPadding()
+        Modifier.fillMaxSize().systemBarsPadding()
     ) {
         // Current song mini bar
         Row(

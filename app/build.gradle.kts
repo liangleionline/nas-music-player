@@ -11,8 +11,8 @@ android {
         applicationId = "com.lianglei.nasmusic"
         minSdk = 26
         targetSdk = 34
-        versionCode = 285
-        versionName = "1.6.0"
+        versionCode = 387
+        versionName = "1.6.7"
     }
 
     buildTypes {
@@ -63,5 +63,6 @@ dependencies {
     implementation("io.coil-kt:coil-compose:2.6.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
 }
+
 
 

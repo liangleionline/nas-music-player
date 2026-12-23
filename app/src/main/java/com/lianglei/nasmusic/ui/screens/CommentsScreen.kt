@@ -68,14 +68,19 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
-/** QQ 的评论接口只认它自己的页宽档位：给 30 会退化成 10 条，25 是实测稳定的一档。 */
-private const val PAGE_SIZE = 25
+/** QQ 的评论接口只认 10 这个页宽档位：给 12 及以上，第一页会把剩下的全塞进来、
+ *  第二页直接返回空，翻页就断了。常量放在 QQCommentCounter 里统一维护。 */
+private const val PAGE_SIZE = QQCommentCounter.PAGE_SIZE
 
 @Composable
 fun CommentsScreen(
     qqId: String,
     songTitle: String,
     songArtist: String,
+    /** 「更多」面板上显示的那个评论数（GetCommentCount 口径，QQ 音乐 App 也拿它显示）。
+     *  列表接口自己带的 commenttotal 对部分歌是 0 或明显偏小（见 QQCommentCounter.fetchList），
+     *  所以顶部总数优先用这个，接口的 total 只做兜底。 */
+    knownTotal: Int = 0,
     onClose: () -> Unit,
 ) {
     val cs = MaterialTheme.colorScheme
@@ -98,6 +103,9 @@ fun CommentsScreen(
     }
 
     var comments by remember(qqId) { mutableStateOf<List<QQComment>>(emptyList()) }
+    // v1.6.3：顶部的「精彩评论」——QQ 自己那套里，精彩和最新是两拨数据，精彩那几条
+    // 有时候根本不在最新列表的前几页里，光看最新会漏
+    var hot by remember(qqId) { mutableStateOf<List<QQComment>>(emptyList()) }
     var total by remember(qqId) { mutableIntStateOf(0) }
     var hasMore by remember(qqId) { mutableStateOf(false) }
     var loading by remember(qqId) { mutableStateOf(true) }
@@ -112,6 +120,10 @@ fun CommentsScreen(
         if (first) {
             loading = true
             failed = false
+            // 精彩评论跟正文并行拉，失败了就只是没有这一块，不影响正文
+            scope.launch {
+                runCatching { QQCommentCounter.hotComments(qqId) }.onSuccess { hot = it }
+            }
         } else {
             loadingMore = true
             moreFailed = false
@@ -142,12 +154,15 @@ fun CommentsScreen(
 
     LaunchedEffect(qqId) { load(0) }
 
-    // 滚到底部自动续页；失败就停在底部的手动重试上，不自动重连
+    // 滚到底部自动续页；失败就停在底部的手动重试上，不自动重连。
+    // v1.6.3：判据改成"可见项离列表末尾还有 3 项以内"（用总项数算），
+    // 这样上面多了「精彩评论」那些头项也不会算错位置。
     LaunchedEffect(listState, qqId) {
         snapshotFlow { listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1 }
             .distinctUntilChanged()
             .collect { last ->
-                if (last >= comments.size - 3 && hasMore && !loading && !loadingMore && !moreFailed) {
+                val items = listState.layoutInfo.totalItemsCount
+                if (items > 0 && last >= items - 3 && hasMore && !loading && !loadingMore && !moreFailed) {
                     load(nextPage)
                 }
             }
@@ -181,9 +196,11 @@ fun CommentsScreen(
                     maxLines = 1, overflow = TextOverflow.Ellipsis
                 )
             }
-            if (total > 0) {
+            // 顶部总数：优先用面板上那个数（和 QQ 音乐 App 一致），接口的 total 兜底
+            val displayTotal = if (knownTotal > 0) knownTotal else total
+            if (displayTotal > 0) {
                 Text(
-                    stringResource(R.string.comment_page_total, total),
+                    stringResource(R.string.comment_page_total, displayTotal),
                     color = cs.onSurfaceVariant, fontSize = 12.sp
                 )
             }
@@ -209,6 +226,18 @@ fun CommentsScreen(
                     Text(stringResource(R.string.comment_page_empty), color = cs.onSurfaceVariant, fontSize = 14.sp)
                 }
                 else -> LazyColumn(Modifier.fillMaxSize(), state = listState) {
+                    // 精彩评论：单列在最上面，下面才是最新评论
+                    if (hot.isNotEmpty()) {
+                        item(key = "hot-title") {
+                            SectionTitle(stringResource(R.string.comment_section_hot))
+                        }
+                        itemsIndexed(hot, key = { i, c -> "h-" + c.id.ifEmpty { i.toString() } }) { _, comment ->
+                            CommentCard(comment)
+                        }
+                        item(key = "all-title") {
+                            SectionTitle(stringResource(R.string.comment_section_all))
+                        }
+                    }
                     itemsIndexed(comments, key = { i, c -> "c-" + c.id.ifEmpty { i.toString() } }) { _, comment ->
                         CommentCard(comment)
                     }
@@ -228,6 +257,12 @@ fun CommentsScreen(
                                         color = cs.primary, fontSize = 13.sp
                                     )
                                 }
+                                // 还有下一页、只是这一帧还没开始拉（自动续页有一帧延迟）：
+                                // 这时候别急着写「没有更多了」，不然滚到底会闪一下"到底了"
+                                hasMore -> CircularProgressIndicator(
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(20.dp)
+                                )
                                 else -> Text(
                                     stringResource(R.string.comment_page_no_more),
                                     color = cs.onSurfaceVariant.copy(alpha = 0.7f), fontSize = 12.sp
@@ -239,6 +274,19 @@ fun CommentsScreen(
             }
         }
     }
+}
+
+/** 分组小标题（精彩评论 / 全部评论）：与整页风格一致，只用主题色和字重区分层级。 */
+@Composable
+private fun SectionTitle(text: String) {
+    val cs = MaterialTheme.colorScheme
+    Text(
+        text,
+        color = cs.onSurface,
+        fontSize = 14.sp,
+        fontWeight = FontWeight.Bold,
+        modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 4.dp)
+    )
 }
 
 /** 一条主楼评论：头像 + 昵称 + 时间 + 正文 + 楼中楼 + 点赞数。 */

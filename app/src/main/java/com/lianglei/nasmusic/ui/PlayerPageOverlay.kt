@@ -17,6 +17,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -25,6 +26,7 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.animation.core.Animatable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
@@ -104,17 +106,41 @@ internal object PlayerPage {
     internal var commentQqId by mutableStateOf("")
     internal var commentSongTitle by mutableStateOf("")
     internal var commentSongArtist by mutableStateOf("")
+    /** v1.6.5：「更多」面板上那个评论数，带到评论页顶部显示。
+     *  列表接口自己的 commenttotal 有些歌是 0（Watson 就是），只靠它顶部会是空的。 */
+    internal var commentTotal by mutableIntStateOf(0)
 
-    fun openComments(qqId: String, title: String, artist: String) {
+    fun openComments(qqId: String, title: String, artist: String, total: Int = 0) {
         commentQqId = qqId
         commentSongTitle = title
         commentSongArtist = artist
+        commentTotal = total
         showComments = true
     }
 
     fun closeComments() {
         showComments = false
     }
+
+    // ---------------- v1.6.1：队列页毛玻璃共用播放页那套烟雾 ----------------
+    /**
+     * 播放页当前的烟雾调色板（4 色，已做切歌渐变）。
+     *
+     * 队列页要在自己脸上盖一层"毛玻璃"，而那层玻璃后面要透出**和播放页同一张烟雾**，
+     * 所以调色板不能各算一份（各算一份必然有一帧对不上），统一由播放页发布到这里。
+     */
+    internal var smokePalette by mutableStateOf(
+        listOf(Color(0xFF6A6A6E), Color(0xFF9A7A4B), Color(0xFF5E7A6A), Color(0xFF4A5A7A))
+    )
+
+    /** 播放页当前的底色（烟雾的中心填充色 + 暗角基色） */
+    internal var smokeBase by mutableStateOf(Color(0xFF2A2A2E))
+
+    /**
+     * 烟雾相位（累计秒数）。播放页与队列页共用**同一个**时钟：
+     * 两层画面同相位才可能逐帧一模一样，否则玻璃后面那份烟是"另一张图"，一动就露馅。
+     */
+    internal val smokePhase = Animatable(0f)
 
     /**
      * v1.5.72：播放页子树是否已经画过至少一帧（由 [com.lianglei.nasmusic.ui.MorphPlayerHost] 在绘制阶段回报）。
@@ -145,6 +171,9 @@ internal object PlayerPage {
      * 这样被抽出来单独画的那张封面才会跟着滑走、歌词从右边进来。
      */
     internal var coverSlidePx by mutableFloatStateOf(0f)
+
+    /** 歌词按钮点击计数：PlayerScreen 监听后动画切换封面/歌词 */
+    internal var lyricToggleRequest by mutableIntStateOf(0)
 
     /** 容器铺满时的真实高度（px）：页面态封面要在整页里居中，不能拿屏幕参数估 */
     internal var fullHeightPx = 0f
