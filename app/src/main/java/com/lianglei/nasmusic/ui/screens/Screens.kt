@@ -20,6 +20,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Alignment
 import com.lianglei.nasmusic.ui.suppressClickOnRightSwipe
+import com.lianglei.nasmusic.ui.theme.LocalNowPlayingAccent
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
@@ -205,7 +206,9 @@ fun SongListScreen(
     loading: Boolean,
     searchTrigger: Boolean = false,
     onPlay: (List<Song>, Int) -> Unit,
-    onShuffle: (List<Song>) -> Unit = {}
+    onShuffle: (List<Song>) -> Unit = {},
+    /** v1.6.4：行右侧「⋮」——打开这一行歌曲的「歌曲信息（更多）」面板 */
+    onMore: ((Song) -> Unit)? = null
 ) {
     var searchQuery by remember { mutableStateOf("") }
     var searching by remember { mutableStateOf(false) }
@@ -234,6 +237,8 @@ fun SongListScreen(
             it.artist.contains(searchQuery, ignoreCase = true)
         }
     }
+    // v1.6.2：正在播放的那一首，列表里标题染蓝，扫一眼就知道现在放的是哪首
+    val nowPlayingId = rememberNowPlayingId()
     Column(Modifier.fillMaxSize()) {
         // v1.5.84：顶栏下面这块留白压缩。原来上下各 16dp，加上 32dp 的状态栏留白后，
         // 列表上方空出一大片；改成上下各 2dp（整行 36dp），歌曲列表整体上提。
@@ -287,12 +292,15 @@ fun SongListScreen(
                     )
                     Spacer(Modifier.width(14.dp))
                     Column(Modifier.weight(1f)) {
-                        Text(s.title, maxLines = 1, fontWeight = FontWeight.Medium, fontSize = 15.sp)
+                        Text(
+                            s.title, maxLines = 1, fontWeight = FontWeight.Medium, fontSize = 15.sp,
+                            color = if (s.id == nowPlayingId) LocalNowPlayingAccent.current else Color.Unspecified
+                        )
                         Spacer(Modifier.height(3.dp))
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             if (s.isHighQuality) {
-                                Box(Modifier.background(Color(0xFFE8DCC8), RoundedCornerShape(3.dp)).padding(horizontal = 4.dp)) {
-                                    Text("HQ", color = Color(0xFF8B6F47), fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                                Box(Modifier.background(Color(0x26FF7A1A), RoundedCornerShape(3.dp)).padding(horizontal = 4.dp)) {
+                                    Text("HQ", color = Color(0xFFFF7A1A), fontSize = 9.sp, fontWeight = FontWeight.Bold)
                                 }
                                 Spacer(Modifier.width(6.dp))
                             }
@@ -312,7 +320,8 @@ fun SongListScreen(
                         },
                         modifier = Modifier.size(36.dp)
                     ) { Icon(Icons.Filled.Add, stringResource(R.string.add_next), tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp)) }
-                    Icon(Icons.Filled.MoreVert, "more", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(8.dp))
+                    // v1.6.4：「⋮」不再是个死图标，点它弹这一行的歌曲信息面板
+                    RowMoreButton(onMore?.let { cb -> { cb(s) } })
                 }
             }
         }
@@ -459,7 +468,7 @@ fun FolderListScreen(songs: List<Song>, onOpenFolder: (String) -> Unit) {
         }
         items(groups) { (folder, group) ->
             Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp).suppressClickOnRightSwipe { onOpenFolder(folder) }, verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Filled.Folder, null, tint = Color(0xFF7E57C2), modifier = Modifier.size(32.dp))
+                Icon(Icons.Filled.Folder, null, tint = Color(0xFFFF7A1A), modifier = Modifier.size(32.dp))
                 Spacer(Modifier.width(16.dp))
                 Column(Modifier.weight(1f)) {
                     Text(folder, fontWeight = FontWeight.Medium, fontSize = 15.sp)
@@ -482,9 +491,13 @@ fun FolderBrowserScreen(
     songs: List<Song>,
     currentPath: String,
     onOpenFolder: (String) -> Unit,
-    onPlay: (List<Song>, Int) -> Unit
+    onPlay: (List<Song>, Int) -> Unit,
+    /** v1.6.4：行右侧「⋮」——打开这一行歌曲的「歌曲信息（更多）」面板 */
+    onMore: ((Song) -> Unit)? = null
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
+    // v1.6.2：当前目录里正在播放的那一首，标题染蓝
+    val nowPlayingId = rememberNowPlayingId()
     // 若歌曲全部仍是旧缓存的"飞牛NAS"（无路径），自动触发一次强制刷新以拿到服务器真实路径
     var autoRefreshed by remember { mutableStateOf(false) }
     LaunchedEffect(Unit) {
@@ -551,7 +564,7 @@ fun FolderBrowserScreen(
                         .padding(horizontal = 16.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Icon(Icons.Filled.Folder, null, tint = Color(0xFF7E57C2), modifier = Modifier.size(32.dp))
+                    Icon(Icons.Filled.Folder, null, tint = Color(0xFFFF7A1A), modifier = Modifier.size(32.dp))
                     Spacer(Modifier.width(16.dp))
                     Column(Modifier.weight(1f)) {
                         Text(segs.last(), fontWeight = FontWeight.Medium, fontSize = 15.sp, maxLines = 1)
@@ -575,12 +588,15 @@ fun FolderBrowserScreen(
                     )
                     Spacer(Modifier.width(14.dp))
                     Column(Modifier.weight(1f)) {
-                        Text(s.title, maxLines = 1, fontWeight = FontWeight.Medium, fontSize = 15.sp)
+                        Text(
+                            s.title, maxLines = 1, fontWeight = FontWeight.Medium, fontSize = 15.sp,
+                            color = if (s.id == nowPlayingId) LocalNowPlayingAccent.current else Color.Unspecified
+                        )
                         Spacer(Modifier.height(3.dp))
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             if (s.isHighQuality) {
-                                Box(Modifier.background(Color(0xFFE8DCC8), RoundedCornerShape(3.dp)).padding(horizontal = 4.dp)) {
-                                    Text("HQ", color = Color(0xFF8B6F47), fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                                Box(Modifier.background(Color(0x26FF7A1A), RoundedCornerShape(3.dp)).padding(horizontal = 4.dp)) {
+                                    Text("HQ", color = Color(0xFFFF7A1A), fontSize = 9.sp, fontWeight = FontWeight.Bold)
                                 }
                                 Spacer(Modifier.width(6.dp))
                             }
@@ -600,7 +616,8 @@ fun FolderBrowserScreen(
                         },
                         modifier = Modifier.size(36.dp)
                     ) { Icon(Icons.Filled.Add, stringResource(R.string.add_next), tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp)) }
-                    Icon(Icons.Filled.MoreVert, "more", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(8.dp))
+                    // v1.6.4：「⋮」不再是个死图标，点它弹这一行的歌曲信息面板
+                    RowMoreButton(onMore?.let { cb -> { cb(s) } })
                 }
             }
             if (children.isEmpty() && curSongs.isEmpty()) {
@@ -734,9 +751,9 @@ fun ScanSourceScreen() {
                     }
                 ) {
                     Row(Modifier.padding(20.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Filled.Refresh, null, tint = Color(0xFF1F6FEB))
+                        Icon(Icons.Filled.Refresh, null, tint = Color(0xFFFF7A1A))
                         Spacer(Modifier.width(12.dp))
-                        Text(stringResource(R.string.reload_from_server), color = Color(0xFF1F6FEB), fontWeight = FontWeight.Medium)
+                        Text(stringResource(R.string.reload_from_server), color = Color(0xFFFF7A1A), fontWeight = FontWeight.Medium)
                     }
                 }
             }
@@ -765,9 +782,9 @@ fun ScanSourceScreen() {
                     }
                 ) {
                     Row(Modifier.padding(20.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Filled.Refresh, null, tint = Color(0xFF1F6FEB))
+                        Icon(Icons.Filled.Refresh, null, tint = Color(0xFFFF7A1A))
                         Spacer(Modifier.width(12.dp))
-                        Text(stringResource(R.string.scan_start_btn), color = Color(0xFF1F6FEB), fontWeight = FontWeight.Medium)
+                        Text(stringResource(R.string.scan_start_btn), color = Color(0xFFFF7A1A), fontWeight = FontWeight.Medium)
                     }
                 }
             }
@@ -794,9 +811,9 @@ fun ScanSourceScreen() {
             item {
                 Card(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
                     Row(Modifier.clickable { launcher.launch(null) }.padding(16.dp)) {
-                        Icon(Icons.Filled.CreateNewFolder, null, tint = Color(0xFF1F6FEB))
+                        Icon(Icons.Filled.CreateNewFolder, null, tint = Color(0xFFFF7A1A))
                         Spacer(Modifier.width(12.dp))
-                        Text(stringResource(R.string.add_custom_folder), color = Color(0xFF1F6FEB))
+                        Text(stringResource(R.string.add_custom_folder), color = Color(0xFFFF7A1A))
                     }
                 }
             }
@@ -850,9 +867,9 @@ fun ScanSourceScreen() {
             item {
                 Card(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
                     Row(Modifier.clickable { launcher.launch(null) }.padding(16.dp)) {
-                        Icon(Icons.Filled.Add, null, tint = Color(0xFF1F6FEB))
+                        Icon(Icons.Filled.Add, null, tint = Color(0xFFFF7A1A))
                         Spacer(Modifier.width(12.dp))
-                        Text(stringResource(R.string.add_blocked_folder), color = Color(0xFF1F6FEB))
+                        Text(stringResource(R.string.add_blocked_folder), color = Color(0xFFFF7A1A))
                     }
                 }
             }
@@ -933,8 +950,6 @@ fun SettingsScreen(onBack: () -> Unit) {
     var limitMb by remember { mutableIntStateOf(com.lianglei.nasmusic.player.CacheManager.limitMb) }
     var showLimitDialog by remember { mutableStateOf(false) }
     var showCoverDialog by remember { mutableStateOf(false) }
-    var showThemeDialog by remember { mutableStateOf(false) }
-    val themeMode by com.lianglei.nasmusic.data.ThemePrefs.mode.collectAsStateWithLifecycle()
     val scope = androidx.compose.runtime.rememberCoroutineScope()
     val coverEnabled by com.lianglei.nasmusic.data.CoverPrefetcher.enabled.collectAsStateWithLifecycle()
     val coverProgress by com.lianglei.nasmusic.data.CoverPrefetcher.progress.collectAsStateWithLifecycle()
@@ -962,37 +977,13 @@ fun SettingsScreen(onBack: () -> Unit) {
             Text(stringResource(R.string.settings), fontWeight = FontWeight.Bold, fontSize = 18.sp)
         }
 
-        // 外观主题：跟随手机 / 白天 / 夜间（v1.5.30）
-        val themeLabelRes = when (themeMode) {
-            com.lianglei.nasmusic.data.ThemeMode.LIGHT -> R.string.theme_light
-            com.lianglei.nasmusic.data.ThemeMode.DARK -> R.string.theme_dark
-            com.lianglei.nasmusic.data.ThemeMode.SYSTEM -> R.string.theme_system
-        }
-        Row(
-            Modifier.fillMaxWidth().clickable { showThemeDialog = true }
-                .padding(horizontal = 16.dp, vertical = 16.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Icon(Icons.Filled.Palette, null, tint = Color(0xFF1F6FEB), modifier = Modifier.size(28.dp))
-            Spacer(Modifier.width(16.dp))
-            Column(Modifier.weight(1f)) {
-                Text(stringResource(R.string.theme_title), fontWeight = FontWeight.Medium, fontSize = 15.sp)
-                Spacer(Modifier.height(2.dp))
-                Text(
-                    stringResource(themeLabelRes),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 12.sp
-                )
-            }
-            Icon(Icons.Filled.KeyboardArrowRight, null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
-        }
-
         // 音乐缓存：点整行打开「上限设置」弹窗，右侧保留一键清空
         Row(
             Modifier.fillMaxWidth().clickable { showLimitDialog = true }
                 .padding(horizontal = 16.dp, vertical = 16.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Icon(Icons.Filled.DeleteSweep, null, tint = Color(0xFF4CAF50), modifier = Modifier.size(28.dp))
+            Icon(Icons.Filled.DeleteSweep, null, tint = Color(0xFFFF7A1A), modifier = Modifier.size(28.dp))
             Spacer(Modifier.width(16.dp))
             Column(Modifier.weight(1f)) {
                 Text(stringResource(R.string.play_cache), fontWeight = FontWeight.Medium, fontSize = 15.sp)
@@ -1019,7 +1010,7 @@ fun SettingsScreen(onBack: () -> Unit) {
                 },
                 enabled = !clearing && cacheBytes > 0,
                 colors = androidx.compose.material3.ButtonDefaults.buttonColors(
-                    containerColor = Color(0xFF4CAF50)
+                    containerColor = Color(0xFFFF7A1A)
                 ),
                 contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 16.dp, vertical = 6.dp)
             ) {
@@ -1033,7 +1024,7 @@ fun SettingsScreen(onBack: () -> Unit) {
                 .padding(horizontal = 16.dp, vertical = 16.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Icon(Icons.Filled.Image, null, tint = Color(0xFF7E57C2), modifier = Modifier.size(28.dp))
+            Icon(Icons.Filled.Image, null, tint = Color(0xFFFF7A1A), modifier = Modifier.size(28.dp))
             Spacer(Modifier.width(16.dp))
             Column(Modifier.weight(1f)) {
                 Text(stringResource(R.string.cover_prefetch_title), fontWeight = FontWeight.Medium, fontSize = 15.sp)
@@ -1061,7 +1052,7 @@ fun SettingsScreen(onBack: () -> Unit) {
                 },
                 enabled = !clearingCover && coverBytes > 0,
                 colors = androidx.compose.material3.ButtonDefaults.buttonColors(
-                    containerColor = Color(0xFF7E57C2)
+                    containerColor = Color(0xFFFF7A1A)
                 ),
                 contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 16.dp, vertical = 6.dp)
             ) {
@@ -1074,7 +1065,7 @@ fun SettingsScreen(onBack: () -> Unit) {
             Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 16.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Icon(Icons.Filled.MusicNote, null, tint = Color(0xFF00897B), modifier = Modifier.size(28.dp))
+            Icon(Icons.Filled.MusicNote, null, tint = Color(0xFFFF7A1A), modifier = Modifier.size(28.dp))
             Spacer(Modifier.width(16.dp))
             Column(Modifier.weight(1f)) {
                 Text(stringResource(R.string.lyric_match_title), fontWeight = FontWeight.Medium, fontSize = 15.sp)
@@ -1099,7 +1090,7 @@ fun SettingsScreen(onBack: () -> Unit) {
             }.padding(horizontal = 16.dp, vertical = 16.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Icon(Icons.Filled.Refresh, null, tint = Color(0xFFFB8C00), modifier = Modifier.size(28.dp))
+            Icon(Icons.Filled.Refresh, null, tint = Color(0xFFFF7A1A), modifier = Modifier.size(28.dp))
             Spacer(Modifier.width(16.dp))
             Column(Modifier.weight(1f)) {
                 Text(stringResource(R.string.update_check_title), fontWeight = FontWeight.Medium, fontSize = 15.sp)
@@ -1113,7 +1104,7 @@ fun SettingsScreen(onBack: () -> Unit) {
                 onClick = { com.lianglei.nasmusic.data.UpdateCenter.check(context) },
                 enabled = !checkingUpdate,
                 colors = androidx.compose.material3.ButtonDefaults.buttonColors(
-                    containerColor = Color(0xFFFB8C00)
+                    containerColor = Color(0xFFFF7A1A)
                 ),
                 contentPadding = androidx.compose.foundation.layout.PaddingValues(horizontal = 16.dp, vertical = 6.dp)
             ) {
@@ -1131,7 +1122,7 @@ fun SettingsScreen(onBack: () -> Unit) {
                 .padding(horizontal = 16.dp, vertical = 16.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Icon(Icons.Filled.BatteryFull, null, tint = Color(0xFF1F6FEB), modifier = Modifier.size(28.dp))
+            Icon(Icons.Filled.BatteryFull, null, tint = Color(0xFFFF7A1A), modifier = Modifier.size(28.dp))
             Spacer(Modifier.width(16.dp))
             Column(Modifier.weight(1f)) {
                 Text(stringResource(R.string.bg_protect_title), fontWeight = FontWeight.Medium, fontSize = 15.sp)
@@ -1217,44 +1208,6 @@ fun SettingsScreen(onBack: () -> Unit) {
         )
     }
 
-    // 外观主题弹窗：跟随手机 / 白天 / 夜间（v1.5.30）
-    if (showThemeDialog) {
-        val themeOptions = listOf(
-            com.lianglei.nasmusic.data.ThemeMode.SYSTEM to R.string.theme_system,
-            com.lianglei.nasmusic.data.ThemeMode.LIGHT to R.string.theme_light,
-            com.lianglei.nasmusic.data.ThemeMode.DARK to R.string.theme_dark
-        )
-        AlertDialog(
-            onDismissRequest = { showThemeDialog = false },
-            title = { Text(stringResource(R.string.theme_dialog_title)) },
-            text = {
-                Column {
-                    themeOptions.forEach { (mode, labelRes) ->
-                        Row(
-                            Modifier.fillMaxWidth().clickable {
-                                com.lianglei.nasmusic.data.ThemePrefs.setMode(mode)
-                                showThemeDialog = false
-                            }.padding(vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            RadioButton(
-                                selected = themeMode == mode,
-                                onClick = {
-                                    com.lianglei.nasmusic.data.ThemePrefs.setMode(mode)
-                                    showThemeDialog = false
-                                }
-                            )
-                            Spacer(Modifier.width(12.dp))
-                            Text(stringResource(labelRes), fontSize = 15.sp)
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = { showThemeDialog = false }) { Text(stringResource(R.string.ok)) }
-            }
-        )
-    }
 }
 
 
@@ -1299,6 +1252,8 @@ fun StatsScreen(songs: List<Song>, onBack: () -> Unit, onPlay: (List<Song>, Int)
     }
     // 统计页当前展示的歌曲顺序（按播放次数），点歌时整份传下去，保证"下一首"就是列表里的下一首
     val shownSongs = remember(stats) { stats.map { it.first } }
+    // v1.6.2：正在播放的那一首，标题染蓝
+    val nowPlayingId = rememberNowPlayingId()
     // 背景跟随全局 Scaffold 底色（v1.5.10）：原来铺的米黄 #F5F2EC 与其他页面不一致，统一去掉
     Column(Modifier.fillMaxSize()) {
         Row(
@@ -1340,16 +1295,19 @@ fun StatsScreen(songs: List<Song>, onBack: () -> Unit, onPlay: (List<Song>, Int)
                         )
                         Spacer(Modifier.width(12.dp))
                         Column(Modifier.weight(1f)) {
-                            Text(s.title, maxLines = 1, fontSize = 15.sp)
+                            Text(
+                                s.title, maxLines = 1, fontSize = 15.sp,
+                                color = if (s.id == nowPlayingId) LocalNowPlayingAccent.current else Color.Unspecified
+                            )
                             Spacer(Modifier.height(3.dp))
                             Text("${s.artist} - ${s.album}", color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1, fontSize = 12.sp)
                         }
                         // 播放次数徽章
                         Box(
-                            Modifier.background(Color(0xFFE8DCC8), RoundedCornerShape(10.dp))
+                            Modifier.background(Color(0x26FF7A1A), RoundedCornerShape(10.dp))
                                 .padding(horizontal = 8.dp, vertical = 4.dp)
                         ) {
-                            Text(stringResource(R.string.count_times, count), color = Color(0xFF8B6F47), fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                            Text(stringResource(R.string.count_times, count), color = Color(0xFFFF7A1A), fontSize = 12.sp, fontWeight = FontWeight.Bold)
                         }
                     }
                 }

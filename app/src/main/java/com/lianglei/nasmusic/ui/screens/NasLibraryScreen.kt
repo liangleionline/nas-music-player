@@ -46,7 +46,7 @@ fun NasLibraryScreen(
         Card(
             Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp),
             colors = CardDefaults.cardColors(
-                containerColor = if (current == MusicSource.LOCAL) Color(0xFF1F6FEB) else MaterialTheme.colorScheme.surface
+                containerColor = if (current == MusicSource.LOCAL) Color(0xFFFF7A1A) else MaterialTheme.colorScheme.surface
             )
         ) {
             Row(
@@ -101,7 +101,7 @@ fun NasLibraryScreen(
             ) {
                 Icon(
                     Icons.Filled.LibraryMusic, null,
-                    tint = Color(0xFF1F6FEB),
+                    tint = Color(0xFFFF7A1A),
                     modifier = Modifier.size(32.dp)
                 )
                 Spacer(Modifier.width(16.dp))

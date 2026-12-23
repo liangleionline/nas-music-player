@@ -25,6 +25,7 @@ import com.lianglei.nasmusic.data.Song
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import com.lianglei.nasmusic.ui.suppressClickOnRightSwipe
+import com.lianglei.nasmusic.ui.theme.LocalNowPlayingAccent
 
 private fun artUri(albumId: Long) = "content://media/external/audio/albumart/$albumId"
 
@@ -34,9 +35,42 @@ private fun addNextWithToast(song: Song, context: android.content.Context) {
     android.widget.Toast.makeText(context, context.getString(R.string.toast_added_next), android.widget.Toast.LENGTH_SHORT).show()
 }
 
+/**
+ * v1.6.4：列表行右侧那个「⋮」按钮。
+ *
+ * 以前它只是个图标（`Icon(MoreVert)`），点上去什么都不会发生——用户截图里圈出来的正是这一列。
+ * 现在它和其它列表页共用同一个入口：点一下就把这一行**这首歌**的「歌曲信息（更多）」面板弹出来，
+ * 内容和播放页里点「更多」看到的是同一块（标题/艺术家/专辑/评论/来源/播放次数/时长/比特率/
+ * 采样率/文件大小/文件格式 + 永久删除），不需要先播它。
+ *
+ * 没有传 [onMore] 时保持原样：只画图标、不响应点击（视觉上也不加外圈水波纹）。
+ */
+@Composable
+internal fun RowMoreButton(onMore: (() -> Unit)?) {
+    Box(
+        Modifier.size(40.dp).clickable(enabled = onMore != null) { onMore?.invoke() },
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            Icons.Filled.MoreVert,
+            stringResource(R.string.song_more),
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(22.dp)
+        )
+    }
+}
+
 /** Reusable song row matching the Salt Player list style. */
 @Composable
-fun SongRow(song: Song, onClick: () -> Unit, onAddNext: (() -> Unit)? = null) {
+fun SongRow(
+    song: Song,
+    onClick: () -> Unit,
+    onAddNext: (() -> Unit)? = null,
+    onMore: (() -> Unit)? = null
+) {
+    // v1.6.2：正在播放的那一行，标题染成蓝色（其它行保持默认色不变）
+    val nowId = rememberNowPlayingId()
+    val isNowPlaying = song.id == nowId
     Row(
         Modifier.fillMaxWidth().suppressClickOnRightSwipe(onClick = onClick)
             .padding(horizontal = 16.dp, vertical = 10.dp),
@@ -49,12 +83,15 @@ fun SongRow(song: Song, onClick: () -> Unit, onAddNext: (() -> Unit)? = null) {
         )
         Spacer(Modifier.width(14.dp))
         Column(Modifier.weight(1f)) {
-            Text(song.title, maxLines = 1, fontWeight = FontWeight.Medium, fontSize = 15.sp)
+            Text(
+                song.title, maxLines = 1, fontWeight = FontWeight.Medium, fontSize = 15.sp,
+                color = if (isNowPlaying) LocalNowPlayingAccent.current else Color.Unspecified
+            )
             Spacer(Modifier.height(3.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 if (song.isHighQuality) {
-                    Box(Modifier.background(Color(0xFFE8DCC8), RoundedCornerShape(3.dp)).padding(horizontal = 4.dp)) {
-                        Text("HQ", color = Color(0xFF8B6F47), fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                    Box(Modifier.background(Color(0x26FF7A1A), RoundedCornerShape(3.dp)).padding(horizontal = 4.dp)) {
+                        Text("HQ", color = Color(0xFFFF7A1A), fontSize = 9.sp, fontWeight = FontWeight.Bold)
                     }
                     Spacer(Modifier.width(6.dp))
                 }
@@ -67,7 +104,8 @@ fun SongRow(song: Song, onClick: () -> Unit, onAddNext: (() -> Unit)? = null) {
                 Icon(Icons.Filled.Add, stringResource(R.string.add_next), tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.size(20.dp))
             }
         }
-        Icon(Icons.Filled.MoreVert, "more", tint = MaterialTheme.colorScheme.onSurfaceVariant, modifier = Modifier.padding(8.dp))
+        // v1.6.4：原来这里是个裸图标（点了没反应），换成能点的「⋮」——点开这一行的歌曲信息面板
+        RowMoreButton(onMore)
     }
 }
 
@@ -83,7 +121,13 @@ fun SongListHeader(count: Int) {
 
 /** Artist detail page: circular avatar + artist name + songs + albums by this artist. */
 @Composable
-fun ArtistDetailScreen(artistName: String, songs: List<Song>, onPlay: (List<Song>, Int) -> Unit, onOpenAlbum: (Long) -> Unit = {}) {
+fun ArtistDetailScreen(
+    artistName: String,
+    songs: List<Song>,
+    onPlay: (List<Song>, Int) -> Unit,
+    onOpenAlbum: (Long) -> Unit = {},
+    onMore: ((Song) -> Unit)? = null
+) {
     val ctx = androidx.compose.ui.platform.LocalContext.current
     val artistSongs = remember(songs, artistName) { songs.filter { it.artist == artistName } }
     val artistAlbums = remember(artistSongs) { artistSongs.groupBy { it.albumId }.entries }
@@ -113,7 +157,8 @@ fun ArtistDetailScreen(artistName: String, songs: List<Song>, onPlay: (List<Song
             SongRow(
                 s,
                 onClick = { onPlay(artistSongs, i) },
-                onAddNext = { addNextWithToast(s, ctx) }
+                onAddNext = { addNextWithToast(s, ctx) },
+                onMore = onMore?.let { cb -> { cb(s) } }
             )
         }
         item {
@@ -262,6 +307,8 @@ fun AlbumDetailScreen(albumId: Long, songs: List<Song>, onPlay: (List<Song>, Int
         }
     }
     val discGroups = remember(albumSongs, localTags) { albumGroupsOf(albumSongs, localTags) }
+    // v1.6.2：正在播放的曲目标题染蓝
+    val nowPlayingId = rememberNowPlayingId()
     // 播放队列顺序必须与页面展示顺序一致（分组标题不计入队列）
     val shownSongs = remember(discGroups) { discGroups.flatMap { it.songs } }
     val groupStarts = remember(discGroups) {
@@ -324,12 +371,15 @@ fun AlbumDetailScreen(albumId: Long, songs: List<Song>, onPlay: (List<Song>, Int
                     )
                     Spacer(Modifier.width(8.dp))
                     Column(Modifier.weight(1f)) {
-                        Text(s.title, fontSize = 15.sp, maxLines = 1)
+                        Text(
+                            s.title, fontSize = 15.sp, maxLines = 1,
+                            color = if (s.id == nowPlayingId) LocalNowPlayingAccent.current else Color.Unspecified
+                        )
                         Spacer(Modifier.height(2.dp))
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             if (s.isHighQuality) {
-                                Box(Modifier.background(Color(0xFFE8DCC8), RoundedCornerShape(3.dp)).padding(horizontal = 4.dp)) {
-                                    Text("HQ", color = Color(0xFF8B6F47), fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                                Box(Modifier.background(Color(0x26FF7A1A), RoundedCornerShape(3.dp)).padding(horizontal = 4.dp)) {
+                                    Text("HQ", color = Color(0xFFFF7A1A), fontSize = 9.sp, fontWeight = FontWeight.Bold)
                                 }
                                 Spacer(Modifier.width(6.dp))
                             }
@@ -343,7 +393,7 @@ fun AlbumDetailScreen(albumId: Long, songs: List<Song>, onPlay: (List<Song>, Int
             Text(
                 stringResource(R.string.contrib_artists),
                 Modifier.padding(horizontal = 20.dp, vertical = 16.dp),
-                color = Color(0xFF1F6FEB), fontWeight = FontWeight.Medium
+                color = Color(0xFFFF7A1A), fontWeight = FontWeight.Medium
             )
         }
         items(artists.size) { i ->
@@ -387,7 +437,12 @@ private fun fmtDuration(ms: Long): String {
 
 /** Folder detail page: songs in this folder, same list layout + same sorting as the songs page. */
 @Composable
-fun FolderDetailScreen(folderName: String, songs: List<Song>, onPlay: (List<Song>, Int) -> Unit) {
+fun FolderDetailScreen(
+    folderName: String,
+    songs: List<Song>,
+    onPlay: (List<Song>, Int) -> Unit,
+    onMore: ((Song) -> Unit)? = null
+) {
     // 与文件夹浏览页共用同一份排序偏好（都是"文件夹里的歌曲列表"）
     val sort = rememberSortState(com.lianglei.nasmusic.data.SortPrefs.FOLDERS)
     var showSortSheet by remember { mutableStateOf(false) }
@@ -408,7 +463,8 @@ fun FolderDetailScreen(folderName: String, songs: List<Song>, onPlay: (List<Song
                 SongRow(
                     s,
                     onClick = { onPlay(shown, i) },
-                    onAddNext = { addNextWithToast(s, ctx) }
+                    onAddNext = { addNextWithToast(s, ctx) },
+                    onMore = onMore?.let { cb -> { cb(s) } }
                 )
             }
         }
@@ -429,7 +485,12 @@ fun FolderDetailScreen(folderName: String, songs: List<Song>, onPlay: (List<Song
 
 /** Playlist detail page: placeholder playlist songs (show all songs for now). */
 @Composable
-fun PlaylistDetailScreen(name: String, songs: List<Song>, onPlay: (Int) -> Unit) {
+fun PlaylistDetailScreen(
+    name: String,
+    songs: List<Song>,
+    onPlay: (Int) -> Unit,
+    onMore: ((Song) -> Unit)? = null
+) {
     val ctx = androidx.compose.ui.platform.LocalContext.current
     Column(Modifier.fillMaxSize()) {
         SongListHeader(songs.size)
@@ -439,7 +500,8 @@ fun PlaylistDetailScreen(name: String, songs: List<Song>, onPlay: (Int) -> Unit)
                 SongRow(
                     s,
                     onClick = { onPlay(i) },
-                    onAddNext = { addNextWithToast(s, ctx) }
+                    onAddNext = { addNextWithToast(s, ctx) },
+                    onMore = onMore?.let { cb -> { cb(s) } }
                 )
             }
         }

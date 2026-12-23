@@ -105,7 +105,7 @@ private val mainEntries = listOf(
 
 /** 抽屉系统项（含 NAS 一级入口） */
 private val systemEntries = listOf(
-    DrawerEntry(R.string.library_title, Icons.Filled.Cloud, Color(0xFF1F6FEB), "library"),
+    DrawerEntry(R.string.library_title, Icons.Filled.Cloud, Color(0xFFFF7A1A), "library"),
     DrawerEntry(R.string.scan_music, Icons.Filled.FolderSpecial, Color(0xFF5C6BC0), "scan"),
     DrawerEntry(R.string.stats, Icons.Filled.QueryStats, Color(0xFFE74C3C), "stats"),
     DrawerEntry(R.string.settings, Icons.Filled.Settings, Color(0xFF4CAF50), "settings"),
@@ -196,6 +196,26 @@ fun HomeRoot() {
     // v1.5.57：大屏平板横屏改用常驻侧栏（不再有抽屉推拉）；手机与平板竖屏仍走原抽屉。
     val isWide = isWideLayout()
 
+    // v1.6.4：列表行右侧「⋮」打开的那首歌。非空 = 歌曲信息面板正开着。
+    // 面板本体（TrackInfoSheet）只认一个 Song，跟"当前在放哪首"无关，所以任何一行都能直接开。
+    var infoSong by remember { mutableStateOf<Song?>(null) }
+    val openInfo: (Song) -> Unit = remember { { s: Song -> infoSong = s } }
+
+    // v1.6.4：面板是深色底 + 一层黑遮罩，它/评论页盖着时状态栏图标得是白的；
+    // 关掉后按当前主题还原（评论页退出时统一刷白，从浅色首页点进去再退出来会白字看不见）。
+    // 播放页 / 队列页亮着的时候不碰——那两处各自管（MorphPlayerHost 的 pageRevealed）。
+    val themeMode by com.lianglei.nasmusic.data.ThemePrefs.mode.collectAsStateWithLifecycle()
+    val systemDark = androidx.compose.foundation.isSystemInDarkTheme()
+    val darkTheme = com.lianglei.nasmusic.data.ThemePrefs.resolveDark(themeMode, systemDark)
+    LaunchedEffect(infoSong, PlayerPage.showComments, darkTheme) {
+        val overlay = infoSong != null || PlayerPage.showComments
+        val playerPageUp = PlayerPage.progress > 0.02f || PlayerPage.showQueue
+        if (!overlay && playerPageUp) return@LaunchedEffect
+        val w = (context as? android.app.Activity)?.window ?: return@LaunchedEffect
+        androidx.core.view.WindowInsetsControllerCompat(w, w.decorView)
+            .isAppearanceLightStatusBars = if (overlay) false else !darkTheme
+    }
+
     if (isWide) {
         Box(Modifier.fillMaxSize()) {
             HomeContent(
@@ -204,11 +224,14 @@ fun HomeRoot() {
                 drawerOpenState = drawerOpenState,
                 onOpenDrawer = {},
                 onCloseDrawer = {},
-                isWide = true
+                isWide = true,
+                onMore = openInfo
             )
             // v1.5.70：平板横屏也换成同一个控件（morph），播放页不再是另一个浮层
             // v1.5.80：把 nav 传进去——播放页「更多」面板里的艺术家 / 专辑要跳详情页
             MorphPlayerHost(nav = nav)
+            // v1.6.4：列表「⋮」开的歌曲信息面板——比播放条/评论页更靠上层
+            ListSongInfoSheet(song = infoSong, nav = nav, onDismiss = { infoSong = null })
         }
         return
     }
@@ -233,7 +256,10 @@ fun HomeRoot() {
                         drawerOpenState = drawerOpenState,
                         onOpenDrawer = { drawerLayoutRef?.openDrawer(GravityCompat.START) },
                         onCloseDrawer = { drawerLayoutRef?.closeDrawer(GravityCompat.START) },
-                        isWide = false
+                        isWide = false,
+                        // v1.6.6：这里漏传 onMore，手机上「⋮」拿到的是 null → 点击被禁用，
+                        // 表现就是"点了没反应"（平板横屏那条分支当时传了，所以只有手机坏）
+                        onMore = openInfo
                     )
                 }
             }
@@ -287,6 +313,8 @@ fun HomeRoot() {
     // 底边钉在屏幕底部的一个容器，高度随拖动长大，封面/标题在里面同比例长大；
     // 原来「播放条 + 独立播放页浮层」的两份实现在这个分支上不再参与手机布局。
     MorphPlayerHost(nav = nav)
+    // v1.6.4：列表「⋮」开的歌曲信息面板——比播放条/评论页更靠上层
+    ListSongInfoSheet(song = infoSong, nav = nav, onDismiss = { infoSong = null })
     }
 }
 
@@ -323,7 +351,9 @@ private fun HomeContent(
     drawerOpenState: MutableState<Boolean>,
     onOpenDrawer: () -> Unit,
     onCloseDrawer: () -> Unit,
-    isWide: Boolean = false
+    isWide: Boolean = false,
+    /** v1.6.4：列表行右侧「⋮」的落点——由 HomeRoot 把这首歌塞进歌曲信息面板 */
+    onMore: ((Song) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val backStack by nav.currentBackStackEntryAsState()
@@ -474,7 +504,8 @@ private fun HomeContent(
                         SongListScreen(
                             songs, loading, searchTrigger,
                             onPlay = { list, idx -> PlayerManager.playQueue(list, idx); openPlayer() },
-                            onShuffle = { list -> PlayerManager.shufflePlay(list); openPlayer() }
+                            onShuffle = { list -> PlayerManager.shufflePlay(list); openPlayer() },
+                            onMore = onMore
                         )
                     }
                     composable("albums") { AlbumGridScreen(songs, onOpenAlbum = { albumId -> nav.navigate("album/$albumId") }) }
@@ -485,7 +516,8 @@ private fun HomeContent(
                                 songs = songs,
                                 currentPath = "",
                                 onOpenFolder = { path -> if (path.isNotBlank()) nav.navigate("fbrowse/" + java.net.URLEncoder.encode(path, "UTF-8").replace("+", "%20")) },
-                                onPlay = { list, idx -> PlayerManager.playQueue(list, idx); openPlayer() }
+                                onPlay = { list, idx -> PlayerManager.playQueue(list, idx); openPlayer() },
+                                onMore = onMore
                             )
                         } else {
                             FolderListScreen(songs, onOpenFolder = { name -> if (name.isNotBlank()) nav.navigate("folder/" + java.net.URLEncoder.encode(name, "UTF-8").replace("+", "%20")) })
@@ -500,7 +532,7 @@ private fun HomeContent(
                     composable("about") { AboutScreen() }
                     composable("artist/{name}") { backStackEntry ->
                         val name = backStackEntry.arguments?.getString("name") ?: ""
-                        ArtistDetailScreen(name, songs, onPlay = { list, idx -> PlayerManager.playQueue(list, idx); openPlayer() }, onOpenAlbum = { albumId -> nav.navigate("album/$albumId") })
+                        ArtistDetailScreen(name, songs, onPlay = { list, idx -> PlayerManager.playQueue(list, idx); openPlayer() }, onOpenAlbum = { albumId -> nav.navigate("album/$albumId") }, onMore = onMore)
                     }
                     composable("album/{albumId}") { backStackEntry ->
                         val albumId = backStackEntry.arguments?.getString("albumId")?.toLongOrNull() ?: 0L
@@ -508,7 +540,7 @@ private fun HomeContent(
                     }
                     composable("folder/{name}") { backStackEntry ->
                         val name = backStackEntry.arguments?.getString("name") ?: ""
-                        FolderDetailScreen(name, songs) { list, idx -> PlayerManager.playQueue(list, idx); openPlayer() }
+                        FolderDetailScreen(name, songs, { list, idx -> PlayerManager.playQueue(list, idx); openPlayer() }, onMore = onMore)
                     }
                     composable("fbrowse/{path}") { backStackEntry ->
                         val path = backStackEntry.arguments?.getString("path") ?: ""
@@ -516,7 +548,8 @@ private fun HomeContent(
                             songs = songs,
                             currentPath = path,
                             onOpenFolder = { p -> if (p.isNotBlank()) nav.navigate("fbrowse/" + java.net.URLEncoder.encode(p, "UTF-8").replace("+", "%20")) },
-                            onPlay = { list, idx -> PlayerManager.playQueue(list, idx); openPlayer() }
+                            onPlay = { list, idx -> PlayerManager.playQueue(list, idx); openPlayer() },
+                            onMore = onMore
                         )
                     }
                     composable("playlist/{guid}") { backStackEntry ->
@@ -539,7 +572,7 @@ private fun HomeContent(
                                 CircularProgressIndicator()
                             }
                         } else {
-                            PlaylistDetailScreen(plName, playlistSongs) { idx -> PlayerManager.playQueue(playlistSongs, idx); openPlayer() }
+                            PlaylistDetailScreen(plName, playlistSongs, { idx -> PlayerManager.playQueue(playlistSongs, idx); openPlayer() }, onMore = onMore)
                         }
                     }
                 }
@@ -557,7 +590,7 @@ private fun HomeContent(
     if (retryPrompt) {
         AlertDialog(
             onDismissRequest = {},
-            containerColor = Color(0xFF26282F),
+            containerColor = Color(0xFF23242A),
             titleContentColor = Color.White,
             textContentColor = Color.White,
             confirmButton = {
@@ -608,7 +641,7 @@ private fun DrawerPanel(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(
                             if (currentSource == MusicSource.FEINIU) Icons.Filled.CloudDone else Icons.Filled.Cloud,
-                            null, tint = Color(0xFF1F6FEB), modifier = Modifier.size(18.dp)
+                            null, tint = Color(0xFFFF7A1A), modifier = Modifier.size(18.dp)
                         )
                         Spacer(Modifier.width(8.dp))
                         Text(
@@ -633,14 +666,14 @@ private fun DrawerPanel(
                         }.padding(vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(Icons.Filled.SwapHoriz, null, tint = Color(0xFF1F6FEB), modifier = Modifier.size(16.dp))
+                        Icon(Icons.Filled.SwapHoriz, null, tint = Color(0xFFFF7A1A), modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
                         Text(
                             if (currentSource == MusicSource.FEINIU)
                                 stringResource(R.string.switch_local_music)
                             else
                                 stringResource(R.string.open_nas_library),
-                            color = Color(0xFF1F6FEB), fontSize = 13.sp
+                            color = Color(0xFFFF7A1A), fontSize = 13.sp
                         )
                     }
                 }
@@ -684,7 +717,13 @@ private fun DrawerGroup(entries: List<DrawerEntry>, selectedRoute: String? = nul
                 .padding(horizontal = 12.dp, vertical = 11.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Icon(e.icon, null, tint = e.tint, modifier = Modifier.size(22.dp))
+            // v1.6.7-ui1：抽屉图标收敛成灰，选中项才亮橙（淡雅打底、一点骚气）
+            Icon(
+                e.icon, null,
+                tint = if (selected) MaterialTheme.colorScheme.primary
+                else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(22.dp)
+            )
             Spacer(Modifier.width(20.dp))
             Text(
                 stringResource(e.labelRes),
@@ -729,7 +768,7 @@ private fun PadSidebar(nav: NavHostController, currentRoute: String?) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(
                             if (currentSource == MusicSource.FEINIU) Icons.Filled.CloudDone else Icons.Filled.Cloud,
-                            null, tint = Color(0xFF1F6FEB), modifier = Modifier.size(18.dp)
+                            null, tint = Color(0xFFFF7A1A), modifier = Modifier.size(18.dp)
                         )
                         Spacer(Modifier.width(8.dp))
                         Text(
@@ -753,14 +792,14 @@ private fun PadSidebar(nav: NavHostController, currentRoute: String?) {
                         }.padding(vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(Icons.Filled.SwapHoriz, null, tint = Color(0xFF1F6FEB), modifier = Modifier.size(16.dp))
+                        Icon(Icons.Filled.SwapHoriz, null, tint = Color(0xFFFF7A1A), modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
                         Text(
                             if (currentSource == MusicSource.FEINIU)
                                 stringResource(R.string.switch_local_music)
                             else
                                 stringResource(R.string.open_nas_library),
-                            color = Color(0xFF1F6FEB), fontSize = 13.sp
+                            color = Color(0xFFFF7A1A), fontSize = 13.sp
                         )
                     }
                 }

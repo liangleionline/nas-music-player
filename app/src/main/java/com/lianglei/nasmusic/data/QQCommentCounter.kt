@@ -74,7 +74,10 @@ object QQCommentCounter {
     private const val COMMENT_URL = "https://c.y.qq.com/base/fcgi-bin/fcg_global_comment_h5.fcg"
 
     /** 一次最多查几首候选的评论数（批量接口一次请求就够）。 */
-    private const val MAX_CANDIDATES = 8
+    private const val MAX_CANDIDATES = 10
+
+    /** 评论列表的页宽：服务端只认 10，其它值翻页会断（见 comments() 的说明）。 */
+    const val PAGE_SIZE = 10
 
     private const val OK_TTL_MS = 30L * 60 * 1000
     private const val MISS_TTL_MS = 10L * 60 * 1000
@@ -135,92 +138,140 @@ object QQCommentCounter {
     }
 
     private fun query(title: String, artist: String, album: String): QQCommentResult {
-        val candidates = search(title, artist)
-        if (candidates.isEmpty()) return QQCommentResult.NotFound
+        val titleK = titleKey(title)
+        val baseK = baseTitleKey(title)
+        val artistK = artistKey(listOf(artist))
+        val albumK = titleKey(album)
 
-        val titleKey = titleKey(title)
-        val artistKey = artistKey(listOf(artist))
-        val albumKey = titleKey(album)
+        // 歌名：完全一致，或者去掉结尾括注后一致（QQ 常把中文译名/版本说明塞进括号，
+        // 我们库里的标签往往没有：あんなに一緒だったのに (尽管我们曾在一起) 这种）
+        fun sameTitle(c: Candidate): Boolean =
+            titleKey(c.title) == titleK ||
+                (baseK.isNotEmpty() && baseTitleKey(c.title) == baseK)
 
-        fun hits(candidate: Candidate, sameAlbum: Boolean): Boolean {
-            if (titleKey(candidate.title) != titleKey) return false
-            if (artistKey(candidate.artists) != artistKey) return false
-            if (!sameAlbum) return true
-            return albumKey.isNotEmpty() && titleKey(candidate.album) == albumKey
+        // 艺术家：折叠繁简后完全一致，或者一方的名单整份被另一方包含
+        // （QQ 常把合唱署成「梶浦由记/伊東恵里」，我们库里的标签只有主唱）
+        fun sameArtist(c: Candidate): Boolean {
+            val k = artistKey(c.artists)
+            if (k == artistK) return true
+            val mine = artistK.split('/').filter { it.isNotEmpty() }.toSet()
+            val theirs = k.split('/').filter { it.isNotEmpty() }.toSet()
+            return mine.isNotEmpty() && theirs.isNotEmpty() &&
+                (mine.all { it in theirs } || theirs.all { it in mine })
         }
 
-        val strict = candidates.filter { hits(it, sameAlbum = true) }
-        val picked = strict.ifEmpty { candidates.filter { hits(it, sameAlbum = false) } }
+        fun sameAlbum(c: Candidate) = albumK.isNotEmpty() && titleKey(c.album) == albumK
+
+        // 先按「歌名 + 歌手」搜；一首可信的都没有时，退一步只搜歌名再捞一遍
+        val pool = LinkedHashMap<String, Candidate>()
+        search("$title $artist".trim()).forEach { pool[it.id] = it }
+        var picked = pool.values.filter { sameTitle(it) && sameArtist(it) }
+        if (picked.isEmpty()) {
+            val wider = LinkedHashMap(pool)
+            search(title).forEach { wider[it.id] = it }
+            picked = wider.values.filter { sameTitle(it) && sameArtist(it) }
+        }
         if (picked.isEmpty()) return QQCommentResult.NotFound
 
-        val ids = picked.map { it.id }.distinct().take(MAX_CANDIDATES)
+        // 同专辑的优先：候选超上限时保住最像的那几个；同专辑里一首都没有，
+        // 才退到「同名 + 同艺术家」的那些版本上取评论最多的
+        val strictIds = picked.filter { sameAlbum(it) }.map { it.id }.distinct()
+        val looseIds = picked.filterNot { sameAlbum(it) }.map { it.id }.distinct()
+        val ids = (strictIds + looseIds).distinct().take(MAX_CANDIDATES)
         val counts = fetchCounts(ids)
         if (counts.isEmpty()) return QQCommentResult.Failed
-        val best = counts.entries.maxByOrNull { it.value }!!
-        return QQCommentResult.Found(best.value, best.key)
+        val strictHits = strictIds.mapNotNull { id -> counts[id]?.let { id to it } }
+        val best = (strictHits.ifEmpty { ids.mapNotNull { id -> counts[id]?.let { id to it } } })
+            .maxByOrNull { it.second }
+            ?: return QQCommentResult.Failed
+        return QQCommentResult.Found(best.second, best.first)
     }
 
     /**
      * 拉一页评论（cmd=8 = 最新评论）。
      * 失败直接抛异常，由调用方转成「加载失败，点一下重试」。
+     *
+     * 页宽只能是 10：给 12 及以上，服务端会把剩下的主楼一口气塞进第一页、
+     * 第二页直接返回空数组，翻页就断了（实测 18 条评论只拿到 12 条）。10 是唯一
+     * 能正常翻的档位，230k 评论的大歌也能一直翻到很深。
      */
-    suspend fun comments(qqId: String, page: Int, pageSize: Int = 30): QQCommentPage =
-        withContext(Dispatchers.IO) {
-            val text = getText(
-                COMMENT_URL,
-                linkedMapOf(
-                    "g_tk" to "5381",
-                    "format" to "json",
-                    "biztype" to "1",
-                    "topid" to qqId,
-                    "cmd" to "8",
-                    "pagenum" to page.toString(),
-                    "pagesize" to pageSize.toString(),
+    suspend fun comments(qqId: String, page: Int, pageSize: Int = PAGE_SIZE): QQCommentPage =
+        fetchList(qqId, page, pageSize, cmd = "8")
+
+    /** 精彩评论（cmd=6）：QQ 页面顶上那一块「精彩评论」，一般只有几条。 */
+    suspend fun hotComments(qqId: String): List<QQComment> =
+        fetchList(qqId, page = 0, pageSize = PAGE_SIZE, cmd = "6").comments
+
+    private suspend fun fetchList(
+        qqId: String,
+        page: Int,
+        pageSize: Int,
+        cmd: String,
+    ): QQCommentPage = withContext(Dispatchers.IO) {
+        val text = getText(
+            COMMENT_URL,
+            linkedMapOf(
+                "g_tk" to "5381",
+                "format" to "json",
+                "biztype" to "1",
+                "topid" to qqId,
+                "cmd" to cmd,
+                "pagenum" to page.toString(),
+                "pagesize" to pageSize.toString(),
+            ),
+        )
+        val root = JSONObject(text)
+        if (root.optInt("code", -1) != 0) error("QQ 评论列表 code=${root.optInt("code", -1)}")
+        val node = root.optJSONObject("comment")
+            ?: return@withContext QQCommentPage(0, emptyList(), false)
+        val total = node.optInt("commenttotal", 0)
+        val list = node.optJSONArray("commentlist") ?: JSONArray()
+        val out = ArrayList<QQComment>(list.length())
+        for (i in 0 until list.length()) {
+            val item = list.optJSONObject(i) ?: continue
+            val content = clean(item.optString("rootcommentcontent"))
+            if (content.isEmpty()) continue
+            val replies = ArrayList<QQCommentReply>(2)
+            val replyArray = item.optJSONArray("middlecommentcontent")
+            if (replyArray != null) {
+                for (j in 0 until replyArray.length()) {
+                    val r = replyArray.optJSONObject(j) ?: continue
+                    val replyText = clean(r.optString("subcommentcontent"))
+                    if (replyText.isEmpty()) continue
+                    replies.add(
+                        QQCommentReply(
+                            nick = clean(r.optString("replynick")),
+                            replyToNick = clean(r.optString("replyednick")),
+                            content = replyText,
+                        ),
+                    )
+                }
+            }
+            out.add(
+                QQComment(
+                    id = item.optString("commentid"),
+                    nick = clean(item.optString("nick")).ifEmpty { "QQ 音乐用户" },
+                    avatarUrl = https(item.optString("avatarurl")),
+                    content = content,
+                    likes = item.optInt("praisenum", 0),
+                    timeSeconds = item.optLong("time", 0L),
+                    replies = replies,
                 ),
             )
-            val root = JSONObject(text)
-            if (root.optInt("code", -1) != 0) error("QQ 评论列表 code=${root.optInt("code", -1)}")
-            val node = root.optJSONObject("comment")
-                ?: return@withContext QQCommentPage(0, emptyList(), false)
-            val total = node.optInt("commenttotal", 0)
-            val list = node.optJSONArray("commentlist") ?: JSONArray()
-            val out = ArrayList<QQComment>(list.length())
-            for (i in 0 until list.length()) {
-                val item = list.optJSONObject(i) ?: continue
-                val content = clean(item.optString("rootcommentcontent"))
-                if (content.isEmpty()) continue
-                val replies = ArrayList<QQCommentReply>(2)
-                val replyArray = item.optJSONArray("middlecommentcontent")
-                if (replyArray != null) {
-                    for (j in 0 until replyArray.length()) {
-                        val r = replyArray.optJSONObject(j) ?: continue
-                        val replyText = clean(r.optString("subcommentcontent"))
-                        if (replyText.isEmpty()) continue
-                        replies.add(
-                            QQCommentReply(
-                                nick = clean(r.optString("replynick")),
-                                replyToNick = clean(r.optString("replyednick")),
-                                content = replyText,
-                            ),
-                        )
-                    }
-                }
-                out.add(
-                    QQComment(
-                        id = item.optString("commentid"),
-                        nick = clean(item.optString("nick")).ifEmpty { "QQ 音乐用户" },
-                        avatarUrl = https(item.optString("avatarurl")),
-                        content = content,
-                        likes = item.optInt("praisenum", 0),
-                        timeSeconds = item.optLong("time", 0L),
-                        replies = replies,
-                    ),
-                )
-            }
-            // QQ 的 commenttotal 是主楼总数，比 GetCommentCount 的口径小；分页以它为准
-            val hasMore = list.length() >= pageSize && (page + 1) * pageSize < total
-            QQCommentPage(total = total, comments = out, hasMore = hasMore)
         }
+        // 还有没有下一页，只看「这一页给满没给满」+ 服务端的 morecomment 标记。
+        //
+        // commenttotal 完全靠不住，不能拿它拦翻页（v1.6.5 实测）：
+        //  - Watson（734091354）commenttotal 恒为 0，可页码一路翻到 77 页都有货（771 条主楼），
+        //    以前按「(page+1)*pageSize < total」算，0 条的时候第一页就判定没有更多，
+        //    于是面板显示 997 条评论、点进去只看到 10 条就「没有更多了」；
+        //  - 晴天（230665）commenttotal 报 12，实际能拿到 23 条（10+10+3）。
+        // 所以 total 只当参考值（给页面顶部显示用），翻页交给 morecomment：
+        // 服务端还有下一页时给 1，翻到底给 0。
+        val moreFlag = root.optInt("morecomment", 1) != 0
+        val hasMore = list.length() >= pageSize && moreFlag
+        QQCommentPage(total = total, comments = out, hasMore = hasMore)
+    }
 
     /** 头像 URL 都是 http://thirdqq.qlogo.cn，明文会被拦，统一升成 https。 */
     private fun https(url: String): String = when {
@@ -240,11 +291,12 @@ object QQCommentCounter {
         val album: String,
     )
 
-    private fun search(title: String, artist: String): List<Candidate> {
+    /** 公开搜索：关键词直接拼（"歌名 歌手" 或只给歌名），一次最多 20 条候选。 */
+    private fun search(keyword: String): List<Candidate> {
         val text = getText(
             SEARCH_URL,
             linkedMapOf(
-                "w" to "$title $artist".trim(),
+                "w" to keyword.trim(),
                 "format" to "json",
                 "p" to "1",
                 "n" to "20",
@@ -364,6 +416,24 @@ object QQCommentCounter {
     /** 标题 / 专辑比较用的键：全半角归一、小写、去掉所有空白，保留括号和标点。 */
     private fun titleKey(value: String): String = normalize(value).replace(whitespace, "")
 
+    /** 结尾括注：（Live）（尽管我们曾在一起）[Remix]【…】——归一后括号前可能已经没空格 */
+    private val tailBracket = Regex("[-—~～·]*[\\(（\\[【][^\\)）\\]】]*[\\)）\\]】]\\s*$")
+
+    /**
+     * 去掉结尾括注的标题键。
+     * QQ 的曲名常带中文译名或版本说明（あんなに一緒だったのに (尽管我们曾在一起)），
+     * 我们库里的标签多半没有，直接用 titleKey 会比不上。
+     */
+    private fun baseTitleKey(raw: String): String {
+        var key = titleKey(raw)
+        while (true) {
+            val next = key.replace(tailBracket, "").trim()
+            if (next == key) return key
+            if (next.isEmpty()) return key // 整个标题都在括号里，保持原样
+            key = next
+        }
+    }
+
     /** 艺术家比较用的键：按 / 、 , & ; · 和 feat. 劈开，各自归一后排序拼起来。 */
     private fun artistKey(values: List<String>): String = values
         .flatMap { artistSeparator.split(it) }
@@ -372,12 +442,40 @@ object QQCommentCounter {
         .sorted()
         .joinToString("/")
 
+    /**
+     * 字符串归一：先折叠繁简（v1.6.3），再全半角归一、小写、把全角括号统一成半角。
+     *
+     * 折叠这一步是必须的：QQ 音乐的曲名/歌手用简体（梶浦由记），我们曲库的标签
+     * 常是繁体或日文汉字（梶浦由記）。不折叠的话 記≠记，整首歌直接被判成"没有评论"——
+     * 「fatigue」就是这么显示成 0 条评论的，而它其实有 16 条。
+     */
     private fun normalize(value: String): String = Normalizer
-        .normalize(value, Normalizer.Form.NFKC)
+        .normalize(fold(value), Normalizer.Form.NFKC)
         .lowercase(Locale.ROOT)
         .replace('（', '(')
         .replace('）', ')')
         .trim()
+
+    /** 繁→简折叠器。ICU 的这条转写规则只动汉字，假名/拉丁字母保持原样。 */
+    private val t2s: android.icu.text.Transliterator? by lazy {
+        try {
+            android.icu.text.Transliterator.getInstance("Traditional-Simplified")
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private val t2sLock = Any()
+
+    private fun fold(value: String): String {
+        val t = t2s ?: return value
+        return try {
+            // ICU 的 Transliterator 实例不是线程安全的，查评论是多线程起的，加锁
+            synchronized(t2sLock) { t.transliterate(value) }
+        } catch (_: Throwable) {
+            value
+        }
+    }
 
     /** QQ 接口里偶尔带 <em> 高亮和 HTML 实体，这里清干净。 */
     private fun decode(value: String): String = value

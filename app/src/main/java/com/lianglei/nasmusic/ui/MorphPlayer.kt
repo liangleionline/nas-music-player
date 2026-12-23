@@ -9,6 +9,10 @@ import androidx.compose.animation.core.LinearOutSlowInEasing
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -33,6 +37,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.QueueMusic
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -41,6 +46,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -50,13 +56,19 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.res.imageResource
 import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
@@ -84,8 +96,10 @@ import com.lianglei.nasmusic.data.Song
 import com.lianglei.nasmusic.player.PlayMode
 import com.lianglei.nasmusic.player.PlayerManager
 import com.lianglei.nasmusic.ui.screens.PlayerScreen
+import com.lianglei.nasmusic.ui.screens.SmokeBackdrop
 import com.lianglei.nasmusic.ui.screens.TrackInfoSheet
 import com.lianglei.nasmusic.ui.screens.QueueScreen
+import com.lianglei.nasmusic.ui.theme.NeoColors
 import com.lianglei.nasmusic.ui.screens.CommentsScreen
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -121,10 +135,10 @@ internal object MorphSpec {
     val PagePad = 24.dp
     val PageTopPad = 8.dp
     /** 播放页顶部标题行的最小高度 */
-    val PageTitleRow = 56.dp
+    val PageTitleRow = 52.dp
     /** 播放页里的 8dp 间距（标题行→封面区、封面区→底部控件、底部控件→底） */
     val PageRowGap = 8.dp
-    val PageCoverRadius = 12.dp
+    val PageCoverRadius = 14.dp
     /** 顶部标题行右侧的投屏图标 + 12dp 间隔 */
     val PageTitleRight = 38.dp
 
@@ -147,10 +161,10 @@ internal object MorphSpec {
     /** 播放页底部那排控件的高度估值（真实值由 PlayerScreen 量出来回填）
      *  v1.5.69：188dp → 205dp。按 720×1568 录屏量出来，页面态封面中心 y=652px 反解得这排约 205dp；
      *  旧估值小了 17dp，会让第一次拖动（还没量到真值）时封面终点偏高约 17dp。 */
-    val PageBottomFallback = 205.dp
+    val PageBottomFallback = 284.dp
 
     const val BarTitleSp = 14f
-    const val PageTitleSp = 20f
+    const val PageTitleSp = 19f
     const val BarArtistSp = 12f
     const val PageArtistSp = 13f
 }
@@ -170,6 +184,10 @@ private const val COVER_FADE_MS = 220
 internal fun MorphPlayerHost(nav: NavHostController? = null) {
     val scope = rememberCoroutineScope()
     LaunchedEffect(scope) { PlayerPage.attach(scope) }
+    // 歌词态收起播放页时封面/标题的左移量要归零，否则播放条上封面标题被移出屏幕外
+    LaunchedEffect(PlayerPage.progress == 0f) {
+        if (PlayerPage.progress == 0f) PlayerPage.coverSlidePx = 0f
+    }
 
     // v1.5.73：冷启动空闲预热。播放页第一次组合（PlayerScreen 两千多行 + 歌词/调色板/
     // 烟雾背景的首帧）是冷开点歌时动效被吃掉的主因——之前只能在点击之后等它画完，
@@ -194,8 +212,19 @@ internal fun MorphPlayerHost(nav: NavHostController? = null) {
 
     val density = LocalDensity.current
     val cfg = LocalConfiguration.current
-    val screenW = with(density) { cfg.screenWidthDp.dp.toPx() }
-    val screenH = with(density) { cfg.screenHeightDp.dp.toPx() }
+    // 分享弹窗等半透明 Activity 盖上来时可用高度会临时变小，封面落点跟着重算就会往上跳；
+    // 屏幕尺寸按方向记最大值：弹窗盖上来时变小的值不采纳，真旋转时重新记。
+    // 注意不能直接 remember 冻结首帧值——首帧 insets 可能还是 0，冻住就永久少一截、封面整体上移。
+    val screenWNow = with(density) { cfg.screenWidthDp.dp.toPx() }
+    val screenHNow = with(density) { cfg.screenHeightDp.dp.toPx() }
+    val screenWState = remember(cfg.orientation) { mutableFloatStateOf(screenWNow) }
+    val screenHState = remember(cfg.orientation) { mutableFloatStateOf(screenHNow) }
+    SideEffect {
+        if (screenWNow > screenWState.floatValue) screenWState.floatValue = screenWNow
+        if (screenHNow > screenHState.floatValue) screenHState.floatValue = screenHNow
+    }
+    val screenW = screenWState.floatValue
+    val screenH = screenHState.floatValue
 
     val barH = with(density) { MorphSpec.BarHeight.toPx() }
     val barPad = with(density) { MorphSpec.BarPad.toPx() }
@@ -207,8 +236,16 @@ internal fun MorphPlayerHost(nav: NavHostController? = null) {
     val pageTitleRow = with(density) { MorphSpec.PageTitleRow.toPx() }
     val pageRowGap = with(density) { MorphSpec.PageRowGap.toPx() }
     val pageTitleRight = with(density) { MorphSpec.PageTitleRight.toPx() }
-    val statusTop = WindowInsets.statusBars.getTop(density).toFloat()
-    val navBottom = WindowInsets.navigationBars.getBottom(density).toFloat()
+    val statusTopNow = WindowInsets.statusBars.getTop(density).toFloat()
+    val navBottomNow = WindowInsets.navigationBars.getBottom(density).toFloat()
+    val statusTopState = remember(cfg.orientation) { mutableFloatStateOf(statusTopNow) }
+    val navBottomState = remember(cfg.orientation) { mutableFloatStateOf(navBottomNow) }
+    SideEffect {
+        if (statusTopNow > statusTopState.floatValue) statusTopState.floatValue = statusTopNow
+        if (navBottomNow > navBottomState.floatValue) navBottomState.floatValue = navBottomNow
+    }
+    val statusTop = statusTopState.floatValue
+    val navBottom = navBottomState.floatValue
     // v1.5.70：平板横屏走双栏播放页。播放条要让开左侧那块常驻侧栏（不然会盖住侧栏底部），
     // 封面 / 标题在页面态的落点也换成双栏里它们真正待的位置。
     val wide = isWideLayout()
@@ -225,10 +262,17 @@ internal fun MorphPlayerHost(nav: NavHostController? = null) {
     val pageCenterTop = statusTop + pageTopPad + pageTitleRow + pageRowGap
     val pageCenterBottom = (screenH - navBottom - pageRowGap - bottomBlock - pageRowGap)
         .coerceAtLeast(pageCenterTop + 1f)
-    // 播放页里那块封面就是 fillMaxWidth().aspectRatio(1f)：边长恒等于内容宽度，
-    // 跟上下可用高度无关（v1.5.68 里那条 min(可用高度) 会在矮屏/大字上把封面缩掉，已去掉）
-    val pageSide = (screenW - pagePad * 2f).coerceAtLeast(1f)
-    val pageCy = (pageCenterTop + pageCenterBottom) / 2f
+    // v1.6.7-ui1：标题/歌手从顶部挪到封面下方（设计图版式），封面区域底部先留出
+    // 标题块的高度，封面边长取"内容宽度"与"区域高-标题块"的较小者——
+    // 矮屏上封面自动缩一点，标题和底部控件都不会被挤掉。
+    val pageTitleBlock = with(density) { 52.dp.toPx() }
+    val pageCoverBottom = (pageCenterBottom - pageTitleBlock).coerceAtLeast(pageCenterTop + 1f)
+    // v1.6.7-ui3 按设计图量比例：封面边长 = 屏宽 70%（ui2 是 78%，把下面全挤到底部），
+    // 托盘边宽 20dp，封面顶对齐在标题栏下方，标题/标签/进度依次往下排，不留大空档。
+    val pageCoverTop = pageCenterTop + with(density) { 24.dp.toPx() }
+    val pageSide = kotlin.math.min(screenW * 0.70f, pageCoverBottom - pageCoverTop)
+        .coerceAtLeast(1f)
+    val pageCy = pageCoverTop + pageSide / 2f
     val coverRadiusStart = with(density) { MorphSpec.BarCoverRadius.toPx() }
     val coverRadiusEnd = with(density) { MorphSpec.PageCoverRadius.toPx() }
 
@@ -242,13 +286,14 @@ internal fun MorphPlayerHost(nav: NavHostController? = null) {
     val wideRowH = with(density) { MorphSpec.WideRowH.toPx() }
     val wideRowGap = with(density) { MorphSpec.WideRowGap.toPx() }
     // 兜底几何（还没量到版面那一格时用）：按屏幕参数反推
-    val wideSideCalc = kotlin.math.min(
-        kotlin.math.min(halfW - widePad * 2f, contentH - widePad * 2f - wideRowH - wideRowGap),
-        contentH - with(density) { MorphSpec.WideArrowBand.toPx() } * 2f - wideRowH - wideRowGap
-    ).coerceAtLeast(1f)
+    // 与 PlayerWideContent 同比例：封面图 = 屏高62%/屏宽38% 取小，托盘总宽=封面/0.711
+    val wideSideCalc = kotlin.math.min(contentH * 0.62f, screenW * 0.38f).coerceAtLeast(1f)
     // 方形对整宽 = 2×边长 + 间距，整块水平居中 → 左缘 / 封面中心 / 右块起点都从它推
-    val wideLeftCalc = ((screenW - (wideSideCalc * 2f + wideGap)) / 2f).coerceAtLeast(0f)
-    val wideBlockHCalc = wideSideCalc + wideRowGap + wideRowH
+    val wideTrayWCalc = wideSideCalc / 0.711f
+    val wideRightWCalc = (screenW - wideTrayWCalc * 0.84f - wideGap - widePad * 5f).coerceAtLeast(1f)
+    val wideLeftCalc = ((screenW - (wideTrayWCalc * 0.84f + wideGap + wideRightWCalc)) / 2f +
+        (wideTrayWCalc * 0.84f - wideSideCalc) / 2f).coerceAtLeast(0f)
+    val wideBlockHCalc = wideSideCalc
     val wideTopCalc = statusTop + (contentH - wideBlockHCalc) / 2f
 
     // v1.5.71-pad6：优先用版面里那一格的实测矩形（PlayerWideContent 回填）。
@@ -261,24 +306,26 @@ internal fun MorphPlayerHost(nav: NavHostController? = null) {
     val widePairTop = wideMeasured?.let { it.top - PlayerPage.layerOrigin.y } ?: wideTopCalc
     val wideCoverCx = widePairLeft + wideCoverSide / 2f
     // 右上角那个竖排「更多」去掉了，标题占满右栏宽度
-    val wideTitleW = wideCoverSide
+    val wideTitleW = wideRightWCalc
 
     val targetSide = if (wide) wideCoverSide else pageSide
     val targetCx = if (wide) wideCoverCx else screenW / 2f
     val targetCy = if (wide) widePairTop + wideCoverSide / 2f else pageCy
     val targetRadiusEnd = if (wide) with(density) { MorphSpec.WideCoverRadius.toPx() } else coverRadiusEnd
-    val titleTargetX = if (wide) widePairLeft + wideCoverSide + wideGap else pagePad
-    // 标题从封面顶边开始（右块与封面同高、同顶）→ 比旧版顶到状态栏低一截
-    val titleTargetTop = if (wide) widePairTop
-    else statusTop + pageTopPad
-    val titleTargetW = if (wide) wideTitleW else (screenW - pagePad * 2f - pageTitleRight).coerceAtLeast(1f)
+    val titleTargetX = if (wide) widePairLeft + wideCoverSide +
+        (wideCoverSide / 0.711f * 0.84f - wideCoverSide) / 2f + wideGap else pagePad
+    // 平板：标题从封面顶边开始（右块与封面同高、同顶）。
+    // 手机 v1.6.7-ui1：标题落在封面下方 14dp 处，整宽排版（设计图版式）。
+    val titleTargetTop = if (wide) widePairTop - (wideCoverSide / 0.711f * 0.84f - wideCoverSide) / 2f
+    else pageCy + pageSide / 2f + with(density) { 44.dp.toPx() }
+    val titleTargetW = if (wide) wideTitleW else (screenW - pagePad * 2f).coerceAtLeast(1f)
     // 平板：标题块（标题 + 歌手）在右栏里的实测高度，由 PlayerWideContent 量出来回填。
     // 文字块被"居中在 rowH 里"，所以 rowH 给成它自己的高度，顶边就正好落在 bandTop（= 封面顶边）上。
     // 之前在平板传 0，等于让它居中在一条没有高度的行里，标题会被抬到最后 build 里跑到了歌词下方。
     val titleTargetRowH = if (wide) {
         PlayerPage.wideTitleBlockPx.takeIf { it > 0f }
             ?: with(density) { MorphSpec.WideTitleBlockFallback.toPx() }
-    } else pageTitleRow
+    } else with(density) { 62.dp.toPx() }
     val titleSpEnd = if (wide) MorphSpec.WideTitleSp else MorphSpec.PageTitleSp
     val artistSpEnd = if (wide) MorphSpec.WideArtistSp else MorphSpec.PageArtistSp
 
@@ -289,8 +336,15 @@ internal fun MorphPlayerHost(nav: NavHostController? = null) {
     // v1.5.69：底部这排控件一开始就组合好。p≈0 时它被 Column 压成 0 高度、又全透明，
     // 看不见也吃不到触摸；如果等 progress>0.06 才组合，第一次组合正好落在往上拉的起始那几帧，
     // 掉的那一两帧就是用户看到的"起手一顿"。
-    val controlsOn = true
+    val controlsOn by remember { derivedStateOf { PlayerPage.progress > 0.9f } }
     val barButtonsOn by remember { derivedStateOf { PlayerPage.progress < 0.34f } }
+    // 多艺术家（"A / B"）点选：先弹列表选人，再跳转；播放页与更多面板共用
+    var artistChoices by remember { mutableStateOf<List<String>>(emptyList()) }
+    val openArtist: (String) -> Unit = { name ->
+        val parts = name.split(" / ").map { it.trim() }.filter { it.isNotEmpty() }
+        if (parts.size > 1) artistChoices = parts
+        else nav?.let { PlayerPage.close(); openArtistPage(it, name) }
+    }
     val blocking = PlayerPage.blocking
 
     // v1.5.72：歌曲信息面板不再让封面/标题淡出。
@@ -305,7 +359,9 @@ internal fun MorphPlayerHost(nav: NavHostController? = null) {
     // v1.5.73：状态栏图标颜色只认"页面真的露出来了"（progress>0.02），不再认 visible——
     // visible 现在会在冷启动预热时提前为真（进度还是 0），按旧逻辑首页状态栏图标
     // 会被提前刷成白色，在浅色首页上几乎看不见。
-    val pageRevealed by remember { derivedStateOf { PlayerPage.progress > 0.02f } }
+    // v1.6.1：队列页也是深色（播放页同款烟雾），它开着时状态栏图标同样得是白的，
+    // 否则从播放条直接开队列时，深色烟底上压着深色图标，时间电量看不见。
+    val pageRevealed by remember { derivedStateOf { PlayerPage.progress > 0.02f || PlayerPage.showQueue } }
     LaunchedEffect(pageRevealed) {
         val w = activity?.window ?: return@LaunchedEffect
         WindowInsetsControllerCompat(w, w.decorView).isAppearanceLightStatusBars = !pageRevealed
@@ -391,6 +447,27 @@ internal fun MorphPlayerHost(nav: NavHostController? = null) {
                 dragPx = v
             }
         }
+    }
+
+    // v1.6.1：队列页的滑动量（1=完全收起，0=完全展开）提到这里声明——
+    // 播放页的封面 / 标题 / 歌词 / 控制键要跟着它一起藏，得在容器之前就能读到它。
+    val queueSlide = remember { Animatable(1f) }
+    LaunchedEffect(PlayerPage.showQueue) {
+        if (PlayerPage.showQueue) queueSlide.animateTo(0f, tween(280))
+        else queueSlide.animateTo(1f, tween(280))
+    }
+
+    /**
+     * 队列页盖住播放页的比例（0=没盖，1=全盖）。
+     *
+     * 前 45% 行程不淡：那会儿玻璃面板才走到半屏，封面和歌词还在它上面露着，
+     * 一上来就淡会看到"还没盖到就先消失"。淡出从 45% 开始、到完全弹出正好淡完，
+     * 也就是面板盖严的那一刻，下面一点内容都不剩；收起时反过来，缩到底正好全亮回来。
+     */
+    fun queueCoverNow(): Float {
+        val open = (1f - queueSlide.value).coerceIn(0f, 1f)
+        val t = ((open - 0.45f) / 0.55f).coerceIn(0f, 1f)
+        return t * t * (3f - 2f * t)
     }
 
     Box(Modifier.fillMaxSize()) {
@@ -559,6 +636,12 @@ internal fun MorphPlayerHost(nav: NavHostController? = null) {
                         contentMix = { 1f },   // 文字层按进度淡入；缩放被 morphMode 关掉
                         morphMode = true,
                         morphControlsOn = controlsOn,
+                        // v1.6.1：队列页盖上来时把这一页的内容整层藏掉（封面/标题由旁边的节点画，另算）
+                        queueCover = { queueCoverNow() },
+                        onOpenAlbum = nav?.let { n -> { albumId: Long ->
+                            PlayerPage.close()
+                            openAlbumPage(n, albumId)
+                        } },
                     )
                 }
             }
@@ -576,9 +659,11 @@ internal fun MorphPlayerHost(nav: NavHostController? = null) {
                 radiusStart = coverRadiusStart,
                 radiusEnd = targetRadiusEnd,
                 fitInside = wide,
+                queueCover = { queueCoverNow() },
             )
 
             // 2.3 唯一那份标题 / 歌手：从"封面右边"长到页面里的标题位（手机顶部 / 平板右栏）
+            Box(Modifier.graphicsLayer { translationX = PlayerPage.coverSlidePx }) {
             MorphTitle(
                 song = song,
                 barH = barH,
@@ -598,7 +683,10 @@ internal fun MorphPlayerHost(nav: NavHostController? = null) {
                 barArtistColor = onBarDim,
                 dragPx = dragPx,
                 hintOn = hintOn,
+                queueCover = { queueCoverNow() },
+                onOpenArtist = if (nav == null) null else openArtist,
             )
+            }
 
             // 2.35 歌曲信息（更多）面板：v1.5.72 挪到封面/标题**之后**组合，层级压在它们上面。
             // 这样面板往上弹的时候是把封面盖住（没盖到的那一截照旧看得见），
@@ -613,18 +701,47 @@ internal fun MorphPlayerHost(nav: NavHostController? = null) {
                     // v1.5.80：艺术家 / 专辑两行可点。点完先收播放页（缩回底部播放条），
                     // 再把首页导航到对应的艺术家页 / 专辑页——播放页是画在内容之上的浮层，
                     // 不收起的话跳过去也是被它整屏盖住，看着像"点了没反应"。
-                    onOpenArtist = if (nav == null) null else { name ->
+                    // v1.6.4：`if (nav == null) null else {...}` 会被 K2 误报"条件永远为真"，
+                    // 换成 `?.let`（语义一样：nav 为空时这两行不可点）。
+                    onOpenArtist = if (nav == null) null else openArtist,
+                    onOpenAlbum = nav?.let { n -> { albumId: Long ->
                         PlayerPage.close()
-                        openArtistPage(nav, name)
-                    },
-                    onOpenAlbum = if (nav == null) null else { albumId ->
-                        PlayerPage.close()
-                        openAlbumPage(nav, albumId)
-                    },
+                        openAlbumPage(n, albumId)
+                    } },
                     // v1.5.81：评论行——评论页是播放页内的浮层，不收起播放页，返回键回来还是这首歌
-                    onOpenComments = { qqId ->
-                        PlayerPage.openComments(qqId, song.title, song.artist)
+                    // v1.6.5：把面板上那个评论数一起带过去，评论页顶部直接显示同一个数
+                    onOpenComments = { qqId, count ->
+                        PlayerPage.openComments(qqId, song.title, song.artist, count)
                     },
+                )
+            }
+
+            if (artistChoices.isNotEmpty()) {
+                AlertDialog(
+                    onDismissRequest = { artistChoices = emptyList() },
+                    containerColor = Color(0xFF23242A),
+                    title = { Text("选择艺术家", color = Color(0xFFF5F5F7), fontSize = 17.sp, fontWeight = FontWeight.SemiBold) },
+                    text = {
+                        Column {
+                            artistChoices.forEach { name ->
+                                Text(
+                                    name,
+                                    color = Color(0xFFF5F5F7),
+                                    fontSize = 16.sp,
+                                    modifier = Modifier.fillMaxWidth()
+                                        .clickable {
+                                            artistChoices = emptyList()
+                                            nav?.let { PlayerPage.close(); openArtistPage(it, name) }
+                                        }
+                                        .padding(vertical = 12.dp)
+                                )
+                            }
+                        }
+                    },
+                    confirmButton = {},
+                    dismissButton = {
+                        Text("取消", color = Color(0xFFFF7A1A), modifier = Modifier.clickable { artistChoices = emptyList() }.padding(8.dp))
+                    }
                 )
             }
 
@@ -636,7 +753,9 @@ internal fun MorphPlayerHost(nav: NavHostController? = null) {
                         .height(MorphSpec.BarHeight)
                         .padding(end = MorphSpec.BarPad)
                         .graphicsLayer {
-                            alpha = (1f - PlayerPage.bgAlphaOf(PlayerPage.progress.coerceIn(0f, 1f))).coerceIn(0f, 1f)
+                            // v1.6.1：乘以队列页的隐藏比例，玻璃盖上来时这两个键一起藏
+                            alpha = ((1f - PlayerPage.bgAlphaOf(PlayerPage.progress.coerceIn(0f, 1f)))
+                                    * (1f - queueCoverNow())).coerceIn(0f, 1f)
                         },
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -647,7 +766,7 @@ internal fun MorphPlayerHost(nav: NavHostController? = null) {
                             Icon(
                                 if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
                                 contentDescription = null,
-                                tint = onBar,
+                                tint = if (isPlaying) NeoColors.Accent else onBar,
                                 modifier = Modifier.size(28.dp)
                             )
                         }
@@ -660,15 +779,41 @@ internal fun MorphPlayerHost(nav: NavHostController? = null) {
         }
 
         // 3) 队列页：整屏浮层（从播放条直接开队列时容器还很矮，塞在容器里会被裁掉）
-        val queueSlide = remember { Animatable(1f) }
-        LaunchedEffect(PlayerPage.showQueue) {
-            if (PlayerPage.showQueue) queueSlide.animateTo(0f, tween(280))
-            else queueSlide.animateTo(1f, tween(280))
-        }
+        //    v1.6.1：底下那层改成"播放页同款烟雾"，上面盖一层毛玻璃。
+        //    烟那层钉死在屏幕上（不跟手滑）——它必须和播放页的烟逐帧对齐才像同一张背景，
+        //    跟着面板一起滑就会看到两份烟错位；滑动的是上面这层玻璃。
         if (PlayerPage.showQueue || queueSlide.value < 1f) {
+            Box(
+                Modifier.fillMaxSize().graphicsLayer {
+                    // 比面板快一点点铺住（不然从播放条直接开队列时，上半屏还露着首页列表），
+                    // 但也不能太急——一开始就让烟盖满，播放条那几下按钮会先暗一下
+                    alpha = ((1f - queueSlide.value) * 1.6f).coerceIn(0f, 1f)
+                }
+            ) {
+                Box(Modifier.fillMaxSize().background(NeoColors.Bg))
+                // v1.6.7-ui1：烟雾只留一层淡淡的氛围（设计图是炭灰底），不再铺满
+                Box(Modifier.fillMaxSize().alpha(0.07f)) {
+                    SmokeBackdrop(
+                        palette = PlayerPage.smokePalette,
+                        running = true,
+                        centerFill = PlayerPage.smokeBase
+                    )
+                }
+            }
             Box(
                 Modifier.fillMaxSize().graphicsLayer { translationY = queueSlide.value * size.height }
             ) {
+                // 队列页背景：和播放页一样的近黑炭灰渐变，不再带封面色
+                Box(
+                    Modifier.fillMaxSize().background(
+                        Brush.verticalGradient(
+                            listOf(
+                                NeoColors.BgTop.copy(alpha = 0.92f),
+                                NeoColors.BgBottom.copy(alpha = 0.96f)
+                            )
+                        )
+                    )
+                )
                 QueueScreen(onClose = { PlayerPage.showQueue = false })
             }
         }
@@ -688,6 +833,7 @@ internal fun MorphPlayerHost(nav: NavHostController? = null) {
                     qqId = PlayerPage.commentQqId,
                     songTitle = PlayerPage.commentSongTitle,
                     songArtist = PlayerPage.commentSongArtist,
+                    knownTotal = PlayerPage.commentTotal,
                     onClose = { PlayerPage.closeComments() },
                 )
             }
@@ -712,6 +858,8 @@ private fun MorphCover(
     radiusStart: Float,
     radiusEnd: Float,
     fitInside: Boolean,
+    /** v1.6.1：队列页盖住播放页时的隐藏比例（0=原样，1=全藏） */
+    queueCover: () -> Float = { 0f },
 ) {
     // 换歌时原地交叉溶解（不位移、不缩放），与播放条原来的处理一致
     val key = song?.let { "${it.id}|${it.coverId}|${it.albumId}" } ?: ""
@@ -750,12 +898,31 @@ private fun MorphCover(
         if (it.coverId.isNotEmpty()) FnApi.coverUrl(it.coverId)
         else "content://media/external/audio/albumart/${it.albumId}"
     }
+    // v1.6.7-ui1：新拟物托盘 + 橙色霓虹勾边，随展开进度淡入（量化成 8 级，拖动只重组几次）。
+    // 托盘/勾边画在缩放图层里面，尺寸都要除以缩放系数 s，视觉上才是恒定的 dp。
+    val coverDensity = LocalDensity.current
+    val trayStep by remember {
+        derivedStateOf {
+            (PlayerPage.contentScaleOf(PlayerPage.progress.coerceIn(0f, 1f)) * 8f).roundToInt()
+        }
+    }
+    val trayAlpha = trayStep / 8f
+    // 浮雕托盘美术资源（阴影渐变烘焙在图里，代码只贴图缩放）
+    val trayBitmap = ImageBitmap.imageResource(R.drawable.tray_neumorphic)
+    val eApprox = trayAlpha
+    val sApprox = ((barCover + (targetSide - barCover) * eApprox) / targetSide).coerceIn(0.02f, 1f)
+    val radiusLocalDp = with(coverDensity) {
+        ((radiusStart + (radiusEnd - radiusStart) * eApprox) / sApprox).toDp()
+    }
     // 画布恒为「页面尺寸」，播放条上的小图靠 graphicsLayer 等比缩小：
     // 这样封面只按页面尺寸解码一次（放大后再采样会糊，缩小不会）。
     // 位置按"播放条里的原位 → 页面里的目标位"插值，参数与缩放系数 e 完全一致，
     // 也就是录屏反解出的 s = 1-(1-p)^1.8 那套：拖动时封面边走边长大，不会先沉到底再往上跑。
     Box(
-        Modifier.layout { measurable, c ->
+        Modifier
+            // v1.6.1：队列页盖上来时封面一起藏（藏在玻璃后面会透出一块方形虚影）
+            .graphicsLayer { alpha = (1f - queueCover()).coerceIn(0f, 1f) }
+            .layout { measurable, c ->
             val p = PlayerPage.progress.coerceIn(0f, 1f)
             val e = PlayerPage.contentScaleOf(p)
             val h = c.maxHeight.toFloat()
@@ -785,31 +952,95 @@ private fun MorphCover(
                     scaleX = s
                     scaleY = s
                     transformOrigin = TransformOrigin(0.5f, 0.5f)
-                    // 视觉圆角 6dp → 12dp；图层被缩小了，半径要按同一比例放大回来
-                    shape = RoundedCornerShape(
-                        CornerSize((radiusStart + (radiusEnd - radiusStart) * e) / s)
-                    )
-                    clip = true
                     // 播放页里左滑封面时，外面这张封面跟着滑走（歌词从右边进来）
                     translationX = PlayerPage.coverSlidePx
                 }
         ) {
-            previous?.let {
-                AsyncImage(
-                    model = modelOf(it), contentDescription = null,
-                    contentScale = if (fitInside) ContentScale.Fit else ContentScale.Crop,
-                    // 大幅缩小时用 mipmap 采样，播放条上的小图不会闪/毛
-                    filterQuality = FilterQuality.Medium,
-                    modifier = Modifier.fillMaxSize()
+            // 浮雕托盘（美术资源 tray_neumorphic.png）：外阴影/左上高光/内凹槽阴影
+            // 全部烘焙在图里，中间透明开口对齐封面。资源图开口占图宽 71.1%，
+            // 所以贴图边长 = 封面边长 / 0.711，左上角偏移 -20.3% 封面边长。
+            if (trayAlpha > 0f) {
+                Box(
+                    Modifier.fillMaxSize().drawBehind {
+                        // 环境光晕：封面后一团淡淡的橙色反光（设计图 C 的那点骚气）
+                        drawCircle(
+                            brush = Brush.radialGradient(
+                                colors = listOf(
+                                    NeoColors.AccentGlow.copy(alpha = 0.16f * trayAlpha),
+                                    Color.Transparent
+                                ),
+                                center = center,
+                                radius = size.width * 0.78f
+                            ),
+                            radius = size.width * 0.78f,
+                            center = center
+                        )
+                        val imgSide = size.width / 0.711f
+                        val imgOff = -size.width * 0.203f
+                        drawImage(
+                            image = trayBitmap,
+                            dstOffset = androidx.compose.ui.unit.IntOffset(
+                                imgOff.roundToInt(), imgOff.roundToInt()
+                            ),
+                            dstSize = androidx.compose.ui.unit.IntSize(
+                                imgSide.roundToInt(), imgSide.roundToInt()
+                            ),
+                            alpha = trayAlpha,
+                            filterQuality = FilterQuality.High
+                        )
+                    }
                 )
             }
-            AsyncImage(
-                model = modelOf(shown),
-                contentDescription = null,
-                contentScale = if (fitInside) ContentScale.Fit else ContentScale.Crop,
-                filterQuality = FilterQuality.Medium,
-                modifier = Modifier.fillMaxSize().graphicsLayer { alpha = fade.value }
-            )
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        val e = PlayerPage.contentScaleOf(PlayerPage.progress.coerceIn(0f, 1f))
+                        val side = barCover + (targetSide - barCover) * e
+                        val s = (side / targetSide).coerceIn(0.02f, 1f)
+                        // 视觉圆角 6dp → 20dp；图层被缩小了，半径要按同一比例放大回来
+                        shape = RoundedCornerShape(
+                            CornerSize((radiusStart + (radiusEnd - radiusStart) * e) / s)
+                        )
+                        clip = true
+                    }
+            ) {
+                previous?.let {
+                    AsyncImage(
+                        model = modelOf(it), contentDescription = null,
+                        contentScale = if (fitInside) ContentScale.Fit else ContentScale.Crop,
+                        // 大幅缩小时用 mipmap 采样，播放条上的小图不会闪/毛
+                        filterQuality = FilterQuality.Medium,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+                AsyncImage(
+                    model = modelOf(shown),
+                    contentDescription = null,
+                    contentScale = if (fitInside) ContentScale.Fit else ContentScale.Crop,
+                    filterQuality = FilterQuality.Medium,
+                    modifier = Modifier.fillMaxSize().graphicsLayer { alpha = fade.value }
+                )
+            }
+            // 橙色霓虹勾边 + 光晕：设计图里那一点"小骚气"就落在这条边上
+            if (trayAlpha > 0f) {
+                Box(
+                    Modifier
+                        .fillMaxSize()
+                        .shadow(
+                            elevation = (16f / sApprox).dp,
+                            shape = RoundedCornerShape(radiusLocalDp),
+                            clip = false,
+                            ambientColor = NeoColors.AccentGlow.copy(alpha = 0.8f * trayAlpha),
+                            spotColor = NeoColors.AccentGlow.copy(alpha = 0.8f * trayAlpha)
+                        )
+                        .border(
+                            width = (1.5f / sApprox).dp,
+                            color = NeoColors.Accent.copy(alpha = 0.9f * trayAlpha),
+                            shape = RoundedCornerShape(radiusLocalDp)
+                        )
+                )
+            }
         }
     }
 }
@@ -839,7 +1070,9 @@ private fun MorphTitle(
     barArtistColor: Color,
     dragPx: Float,
     hintOn: Boolean,
-    /** 歌曲信息面板打开时淡出（它画在面板之上） */
+    /** v1.6.1：队列页盖住播放页时的隐藏比例（0=原样，1=全藏） */
+    queueCover: () -> Float = { 0f },
+    onOpenArtist: ((String) -> Unit)? = null,
 ) {
     val titleSp by remember {
         derivedStateOf {
@@ -862,7 +1095,7 @@ private fun MorphTitle(
     val mix = mixStep / 8f
     val titleColor = lerp(barTitleColor, Color.White, mix)
     val artistColor = lerp(barArtistColor, Color.White.copy(alpha = 0.6f), mix)
-    val weight = if (mixStep >= 4) FontWeight.Medium else FontWeight.SemiBold
+    val weight = FontWeight.Medium
     val gapDp = (4f * mix).roundToInt()
 
     // 走马灯只在"播放页完全展开、静止"时跑：播放条那条窄带里不滚，拖动的过程中也不滚
@@ -914,6 +1147,8 @@ private fun MorphTitle(
                     .graphicsLayer {
                         // 横滑切歌只属于播放条状态
                         translationX = if (PlayerPage.progress > 0.02f) 0f else dragPx
+                        // v1.6.1：队列页盖上来时标题/歌手一起藏
+                        alpha = (1f - queueCover()).coerceIn(0f, 1f)
                     }
             ) {
                 MarqueeOnceText(
@@ -925,6 +1160,14 @@ private fun MorphTitle(
                     restartKey = marqueeKey,
                 )
                 if (gapDp > 0) Spacer(Modifier.height(gapDp.dp))
+                // 只在播放页展开时挂点击层：禁用态 clickable 也会吃掉播放条的点击展开
+                Box(
+                    if (pageOpen && onOpenArtist != null) Modifier.clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null
+                    ) { song?.artist?.takeIf { it.isNotBlank() }?.let { onOpenArtist?.invoke(it) } }
+                    else Modifier
+                ) {
                 MarqueeOnceText(
                     text = song?.artist ?: "—",
                     color = artistColor,
@@ -932,6 +1175,7 @@ private fun MorphTitle(
                     active = pageOpen,
                     restartKey = marqueeKey,
                 )
+                }
             }
             // 方向提示：和手指同向移动，但走得更快，拖到切歌阈值时正好停在文本区中间
             Text(
@@ -980,7 +1224,7 @@ private val MarqueeSpeedPerSec = 48.dp
  * 字体族 / 字距 / 行高都和真正画出来的那行一致，落点才刚好压在"第二块的正起点"上。
  */
 @Composable
-private fun MarqueeOnceText(
+internal fun MarqueeOnceText(
     text: String,
     color: Color,
     fontSize: TextUnit,
@@ -1019,10 +1263,13 @@ private fun MarqueeOnceText(
         val distance = fullWidth + gapPx
         val speedPx = with(density) { MarqueeSpeedPerSec.toPx() }.coerceAtLeast(1f)
         val durationMs = ((distance / speedPx) * 1000f).toInt().coerceAtLeast(800)
-        offset.animateTo(-distance, tween(durationMs, easing = LinearEasing))
-        // 位移量 = 一整句 + 间距，与 0 位置画面完全等价，归零不会看到跳
-        offset.snapTo(0f)
-        keepRow = false
+        // 跑完一遍停 5 秒再跑，如此循环
+        while (true) {
+            offset.animateTo(-distance, tween(durationMs, easing = LinearEasing))
+            // 位移量 = 一整句 + 间距，与 0 位置画面完全等价，归零不会看到跳
+            offset.snapTo(0f)
+            kotlinx.coroutines.delay(5000)
+        }
     }
 
     Box(Modifier.fillMaxWidth().clipToBounds()) {
@@ -1075,11 +1322,13 @@ private fun MarqueeOnceText(
 // 走的是首页 NavHost 已有的两条路由（和专辑列表 / 艺术家列表点条目完全一样）：
 //   artist/<URL 编码后的艺术家名>   album/<albumId>
 // 已经在同一个目的地时不重复入栈（launchSingleTop），避免连点两下退两次。
-private fun openArtistPage(nav: NavHostController, name: String) {
+// v1.6.4：从 private 放开为 internal——列表行「⋮」打开的信息面板（ListSongInfoSheet）
+// 也要用同两条路由跳转，行为保持一致。
+internal fun openArtistPage(nav: NavHostController, name: String) {
     val encoded = java.net.URLEncoder.encode(name, "UTF-8").replace("+", "%20")
     nav.navigate("artist/$encoded") { launchSingleTop = true }
 }
 
-private fun openAlbumPage(nav: NavHostController, albumId: Long) {
+internal fun openAlbumPage(nav: NavHostController, albumId: Long) {
     nav.navigate("album/$albumId") { launchSingleTop = true }
 }

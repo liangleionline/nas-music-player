@@ -2,4 +2,6 @@
 <paths>
     <!-- 更新包目录：filesDir/update/ -->
     <files-path name="update" path="update/" />
+    <!-- 分享歌曲：cacheDir/share/ -->
+    <cache-path name="share" path="share/" />
 </paths>

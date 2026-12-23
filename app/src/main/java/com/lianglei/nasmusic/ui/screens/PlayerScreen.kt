@@ -3,16 +3,22 @@ package com.lianglei.nasmusic.ui.screens
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -28,12 +34,20 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.res.imageResource
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.graphicsLayer
@@ -47,6 +61,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
@@ -64,6 +79,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import androidx.compose.ui.unit.sp
 import kotlin.math.roundToInt
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -101,6 +117,7 @@ import com.lianglei.nasmusic.player.PlayerManager
 import com.lianglei.nasmusic.ui.PlayerPage
 import com.lianglei.nasmusic.ui.MorphSpec
 import com.lianglei.nasmusic.ui.isWideLayout
+import com.lianglei.nasmusic.ui.theme.NeoColors
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.async
@@ -406,6 +423,11 @@ fun PlayerScreen(
     // 歌词这类重内容等容器长大到能容下它们（p>0.5）再组合，拖动时不白算布局。
     morphMode: Boolean = false,
     morphControlsOn: Boolean = true,
+    // v1.6.1：队列页把整页盖住时，播放页的内容（封面 / 歌词 / 进度 / 控制键）要藏起来——
+    // 队列页现在是半透明的毛玻璃，后面那层东西不藏会透得乱七八糟。
+    // 传的是"被盖住的比例"（0=完全露着，1=全藏），只在 graphicsLayer 绘制阶段读，动画过程不重组。
+    queueCover: () -> Float = { 0f },
+    onOpenAlbum: ((Long) -> Unit)? = null,
 ) {
     val queue by PlayerManager.queue.collectAsStateWithLifecycle()
     val idx by PlayerManager.currentIndex.collectAsStateWithLifecycle()
@@ -835,6 +857,11 @@ fun PlayerScreen(
         animateColorAsState(palette.getOrNull(2) ?: Color(0xFF5E7A6A), tween(900), label = "smoke2").value,
         animateColorAsState(palette.getOrNull(3) ?: Color(0xFF4A5A7A), tween(900), label = "smoke3").value
     )
+    // v1.6.1：把这套配色与底色交给 PlayerPage，队列页的毛玻璃要画"同一张烟"
+    SideEffect {
+        PlayerPage.smokePalette = smokePalette
+        PlayerPage.smokeBase = animatedBase
+    }
 
     // 根容器拦截已上移到 HomeRoot 浮层（条件拦截：显示时拦截、隐藏时不拦截），
     // 内部 Slider/IconButton 等子节点不受影响，正常响应。
@@ -855,13 +882,24 @@ fun PlayerScreen(
         Modifier.fillMaxSize()
     ) {
         Box(Modifier.fillMaxSize().then(bgAlphaMod)) {
-            Box(Modifier.fillMaxSize().background(animatedBase))
-            SmokeBackdrop(palette = smokePalette, running = backgroundRunning, centerFill = animatedBase)
+            // v1.6.7-ui2：炭灰渐变底（设计图上亮下暗），烟雾只留 7% 氛围，主体是托盘与霓虹
+            Box(
+                Modifier.fillMaxSize().background(
+                    Brush.verticalGradient(listOf(NeoColors.BgTop, NeoColors.BgBottom))
+                )
+            )
+            Box(Modifier.fillMaxSize().alpha(0.07f)) {
+                SmokeBackdrop(palette = smokePalette, running = backgroundRunning, centerFill = animatedBase)
+            }
         }
+        // v1.6.1：队列页（毛玻璃）盖上来时，这一页的内容整层淡出——只留背景那层烟，
+        // 玻璃后面就只有烟，不会透出歪七扭八的封面和歌词。
+        val queueFadeMod = Modifier.graphicsLayer { alpha = 1f - queueCover() }
         if (isWide) {
             // 平板横屏：左封面 + 右歌词/控制（右侧静置自动隐藏，点封面唤出）
             // v1.5.70：morph 模式下封面与标题由 MorphPlayerHost 那一个节点画（它一路长到左栏/右栏），
             // 这里只保留排版占位，双栏的排布一个字没动
+            Box(Modifier.fillMaxSize().then(queueFadeMod)) {
             PlayerWideContent(
                 song = song,
                 coverModel = coverModel,
@@ -890,6 +928,7 @@ fun PlayerScreen(
                             ?.onBackPressedDispatcher?.onBackPressed()
                 },
             )
+            }
         } else {
         // v1.5.64：整块内容（不含背景烟雾层）在跟手拖动时绕 (0.16W, 顶边) 缩放——
         // 录屏逐帧反解：面板本身不缩放，缩的只有内容，且横向压缩原点偏左（x≈0.16W）。
@@ -927,50 +966,63 @@ fun PlayerScreen(
             alpha = if (mix <= 0.001f) 1f
             else 1f - (1f - PlayerPage.contentAlpha(openProgress())) * mix
         }
+        // 系统栏边距记最大值：分享弹窗盖上来时 insets 临时变小，systemBarsPadding 会让顶栏往上跳；
+        // 记最大值后弹窗期间边距不变，顶栏/底部都不动（首帧 0 也会被真实值补上）
+        val density = LocalDensity.current
+        val orientation = LocalConfiguration.current.orientation
+        val statusTopNow = WindowInsets.statusBars.getTop(density).toFloat()
+        val navBottomNow = WindowInsets.navigationBars.getBottom(density).toFloat()
+        val statusTopState = remember(orientation) { mutableFloatStateOf(statusTopNow) }
+        val navBottomState = remember(orientation) { mutableFloatStateOf(navBottomNow) }
+        SideEffect {
+            if (statusTopNow > statusTopState.floatValue) statusTopState.floatValue = statusTopNow
+            if (navBottomNow > navBottomState.floatValue) navBottomState.floatValue = navBottomNow
+        }
+        val statusTopDp = with(density) { statusTopState.floatValue.toDp() }
+        val navBottomDp = with(density) { navBottomState.floatValue.toDp() }
         Column(
             // graphicsLayer 在 padding 之前：图层矩形 = 整屏，缩放原点才是"面板左上角"（与录屏量测一致）
-            Modifier.fillMaxSize().then(contentScaleMod)
-                .systemBarsPadding()
-                .padding(start = 24.dp, end = 24.dp, top = 8.dp)
+            Modifier.fillMaxSize().then(queueFadeMod).then(contentScaleMod)
+                .padding(start = 24.dp, end = 24.dp, top = statusTopDp + 8.dp, bottom = navBottomDp)
         ) {
-            // 顶部信息栏：标题（静态单行省略，避免跑马灯裁剪错乱）+ 歌手 + 投屏图标
-            // heightIn(min)：标题/歌手换歌时若某行渲染高度微变，也不会把下方封面与控制条整体带偏
+            // v1.6.7-ui1 顶部栏（设计图版式）：左收起圆钮 / 中 NOW PLAYING / 右更多圆钮。
+            // 标题/歌手已挪到封面下方（morph 模式由 MorphPlayerHost 画，落点同步改过）。
             Row(
-                Modifier.fillMaxWidth().heightIn(min = 56.dp).then(textAlphaMod),
+                Modifier.fillMaxWidth().heightIn(min = 52.dp).then(textAlphaMod),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                if (morphMode) {
-                    // v1.5.66：标题/歌手由 MorphPlayerHost 画（同一个节点从小字长到大字），
-                    // 这里只占住同样的宽度，排版一点都不动
-                    Box(Modifier.weight(1f))
-                } else {
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            song?.title ?: "—",
-                            color = Color.White,
-                            fontSize = 20.sp,
-                            fontWeight = FontWeight.Medium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            song?.artist ?: "",
-                            color = Color.White.copy(alpha = 0.6f),
-                            fontSize = 13.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                NeoCircleButton(
+                    size = 34.dp, iconSize = 17.dp,
+                    icon = Icons.Filled.KeyboardArrowDown,
+                    contentDescription = "收起播放页",
+                    onClick = {
+                        onClose?.invoke()
+                            ?: (ctx.findActivity() as? androidx.activity.ComponentActivity)
+                                ?.onBackPressedDispatcher?.onBackPressed()
                     }
+                )
+                Column(
+                    Modifier.weight(1f),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text(
+                        "NOW PLAYING",
+                        color = Color(0xFF8E9198),
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Medium,
+                        letterSpacing = 3.sp
+                    )
+                    Text(
+                        "正在播放",
+                        color = Color(0xFFC9CBD0),
+                        fontSize = 12.sp
+                    )
                 }
-                Spacer(Modifier.width(12.dp))
-                Icon(
-                    Icons.Filled.Cast, null,
-                    tint = Color.White.copy(alpha = 0.8f),
-                    modifier = Modifier.size(26.dp).graphicsLayer {
-                        // 播放条状态没有这个图标，随页面内容一起淡入
-                        if (morphMode) alpha = PlayerPage.contentAlpha(openProgress())
-                    }
+                NeoCircleButton(
+                    size = 34.dp, iconSize = 17.dp,
+                    icon = Icons.Filled.MoreHoriz,
+                    contentDescription = "更多",
+                    onClick = { PlayerPage.sheetOpen = true }
                 )
             }
             Spacer(Modifier.height(8.dp))
@@ -986,6 +1038,13 @@ fun PlayerScreen(
             val edgePx = with(LocalDensity.current) { 24.dp.toPx() }
             var panelWidth by remember { mutableStateOf(0) }
             val slide = remember { Animatable(0f) } // 0 = 显示封面；-(panelWidth+edgePx) = 显示歌词
+            // 歌词按钮：点击直接动画切换封面/歌词（再点滑回），不用手动左滑
+            LaunchedEffect(PlayerPage.lyricToggleRequest) {
+                if (PlayerPage.lyricToggleRequest == 0 || panelWidth == 0) return@LaunchedEffect
+                val lim = -(panelWidth + edgePx)
+                val target = if (slide.value > lim / 2f) lim else 0f
+                slide.animateTo(target, animationSpec = tween(320))
+            }
             // v1.4.35 手势判定彻底重写（此前多版不稳定根因）：
             // 旧逻辑基于"当前位置/起点位置"判断切换，存在两类问题：
             // ① 位置判断不对称（v1.4.29/31/32 从封面端实际需半程才切）；
@@ -1066,6 +1125,7 @@ fun PlayerScreen(
                 // v1.5.3 切歌不跳：新封面要从 NAS 下载，加载期间保持上一张封面不动，
                 // 原实现会先变空白再弹出新图，视觉上就是"跳一下"。
                 val coverPainter = rememberAsyncImagePainter(model = coverModel)
+                val trayBitmap = ImageBitmap.imageResource(R.drawable.tray_neumorphic)
                 var lastCoverPainter by remember { mutableStateOf<Painter?>(null) }
                 val coverLoaded = coverPainter.state is AsyncImagePainter.State.Success
                 if (coverLoaded) lastCoverPainter = coverPainter
@@ -1085,7 +1145,30 @@ fun PlayerScreen(
                         contentDescription = null,
                         modifier = Modifier.fillMaxWidth().aspectRatio(1f)
                             .graphicsLayer { translationX = slide.value }
-                            .clip(RoundedCornerShape(12.dp))
+                            .shadow(
+                                elevation = 10.dp,
+                                shape = RoundedCornerShape(14.dp),
+                                clip = false,
+                                ambientColor = NeoColors.AccentGlow.copy(alpha = 0.55f),
+                                spotColor = NeoColors.AccentGlow.copy(alpha = 0.55f)
+                            )
+                            .drawBehind {
+                                // 浮雕托盘美术资源（与 morph 模式同一张图，开口占图宽 71.1%）
+                                val imgSide = size.width / 0.711f
+                                val imgOff = -size.width * 0.203f
+                                drawImage(
+                                    image = trayBitmap,
+                                    dstOffset = androidx.compose.ui.unit.IntOffset(
+                                        imgOff.roundToInt(), imgOff.roundToInt()
+                                    ),
+                                    dstSize = androidx.compose.ui.unit.IntSize(
+                                        imgSide.roundToInt(), imgSide.roundToInt()
+                                    ),
+                                    filterQuality = FilterQuality.High
+                                )
+                            }
+                            .border(1.5.dp, NeoColors.Accent.copy(alpha = 0.95f), RoundedCornerShape(14.dp))
+                            .clip(RoundedCornerShape(14.dp))
                     )
                 }
                 // 歌词面板：初始在右侧一屏外（slide+panelWidth+edgePx），滑到位后正好占据原位；透明背景，直接叠在渐变上
@@ -1123,14 +1206,39 @@ fun PlayerScreen(
                         PlayerPage.reportBottomBlock(it.size.height, blockMinAbove)
                     }
             ) {
+            // v1.6.7-ui1：非 morph 入口的标题/歌手（morph 模式由宿主节点画在封面下方）
+            if (!morphMode) {
+                Text(
+                    song?.title ?: "—",
+                    color = Color.White,
+                    fontSize = 19.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    song?.artist ?: "",
+                    color = Color.White.copy(alpha = 0.62f),
+                    fontSize = 14.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(Modifier.height(10.dp))
+            }
+            // 音质/格式标签 + 收藏/分享（收藏与分享先做 UI 占位，接口后补）
+            Box(Modifier.offset(y = (-16).dp)) {
+                val pageSettled by remember { derivedStateOf { openProgress() > 0.9f } }
+                PlayerMetaRow(song, if (pageSettled) onOpenAlbum else null)
+            }
+            Spacer(Modifier.height(6.dp))
             // Progress bar（独立组件：内部 collect pos/dur → 每 500ms 只重组进度条局部）
             PlayerProgressRow()
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(6.dp))
 
-            // Play controls（对齐 Salt：上一曲/下一曲 48dp，播放 72dp）
+            // Play controls：随机/循环圆钮 + 上一首 + 霓虹环播放键 + 下一首
             // 独立组件内部 collect playing：播放开始/暂停瞬间只重组本行，不整屏重组
-            PlayerControlsRow()
-            Spacer(Modifier.height(12.dp))
+            PlayerControlsRow(playMode = playMode, onOpenQueue = onOpenQueue)
+            Spacer(Modifier.height(8.dp))
 
             // 底部操作行（v1.5.58：抽成独立组件，手机单栏与平板横屏共用同一份）
             PlayerActionRow(
@@ -1145,6 +1253,10 @@ fun PlayerScreen(
                 onOpenQueue = onOpenQueue,
                 onMore = { PlayerPage.sheetOpen = true },
             )
+            // 当前歌词行 + 橙色小刻度（设计图底部那一行）
+            PlayerCurrentLyricLine(lrcLines)
+            // 设计图底部留白：内容不贴屏幕底边
+            Spacer(Modifier.height(12.dp))
             }
             }
             Spacer(Modifier.height(8.dp))
@@ -1178,7 +1290,7 @@ fun PlayerScreen(
     if (showSleepDialog) {
         AlertDialog(
             onDismissRequest = { showSleepDialog = false },
-            containerColor = Color(0xFF26282F),
+            containerColor = Color(0xFF23242A),
             titleContentColor = Color.White,
             textContentColor = Color.White,
             confirmButton = {
@@ -1229,9 +1341,202 @@ fun PlayerScreen(
 }
 
 /**
- * 播放页底部操作行：播放模式 / 定时关闭 / 均衡器 / 歌单 / 更多。
- * v1.5.58 从 PlayerScreen 内联代码抽出（内容与原来一致），手机单栏与平板横屏双栏共用一份。
- * 固定 48dp：定时关闭开启后按钮内会多出一行倒计时文字，不固定高度就会把上面的封面/进度条顶上去。
+ * v1.6.7-ui1 新拟物圆钮：炭灰凸起面 + 左上亮边/右下暗影的双向阴影，
+ * 设计图里返回/更多/收藏/分享/随机/循环都是这一颗。
+ */
+@Composable
+private fun NeoCircleButton(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    contentDescription: String?,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    size: Dp = 40.dp,
+    iconSize: Dp = 20.dp,
+    tint: Color = Color(0xFFA8ABB2),
+    // 手指触摸时线条变橙，松开恢复
+    pressTint: Boolean = false,
+) {
+    val interactionSource = remember { MutableInteractionSource() }
+    val isPressed by interactionSource.collectIsPressedAsState()
+    // 圆钮底是美术资源 btn_circle.png（打光/阴影烘焙在图里，圆占图宽 70%）
+    // 浮雕样式统一（与分享按钮一致），启用与否只靠图标线条颜色区分
+    val circleBitmap = ImageBitmap.imageResource(R.drawable.btn_circle)
+    Box(
+        modifier
+            .size(size)
+            .drawBehind {
+                val imgSide = this.size.width / 0.70f
+                val imgOff = -this.size.width * 0.214f
+                drawImage(
+                    image = circleBitmap,
+                    dstOffset = androidx.compose.ui.unit.IntOffset(
+                        imgOff.roundToInt(), imgOff.roundToInt()
+                    ),
+                    dstSize = androidx.compose.ui.unit.IntSize(
+                        imgSide.roundToInt(), imgSide.roundToInt()
+                    ),
+                    filterQuality = FilterQuality.High
+                )
+            }
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = onClick
+            ),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(icon, contentDescription, tint = if (pressTint && isPressed) NeoColors.Accent else tint, modifier = Modifier.size(iconSize))
+    }
+}
+
+/** v1.6.7-ui1 信息标签：HQ 无损音质 / 格式 / 专辑，凹槽小胶囊。 */
+@Composable
+private fun NeoChip(text: String, accent: Boolean = false) {
+    Box(
+        Modifier
+            .background(NeoColors.Surface, RoundedCornerShape(7.dp))
+            .border(1.dp, Color.White.copy(alpha = 0.07f), RoundedCornerShape(7.dp))
+            .padding(horizontal = 8.dp, vertical = 1.dp)
+    ) {
+        Text(
+            text,
+            color = if (accent) NeoColors.Accent else Color.White.copy(alpha = 0.75f),
+            fontSize = 11.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+/**
+ * v1.6.7-ui1 标题下方信息行：左音质/格式/专辑标签，右收藏/分享圆钮。
+ * 收藏与分享先做 UI 占位（本地状态 + 提示），等飞牛接口对接时再接真功能。
+ */
+@Composable
+private fun PlayerMetaRow(song: Song?, onOpenAlbum: ((Long) -> Unit)? = null) {
+    val ctx = LocalContext.current
+    var liked by remember(song?.id) { mutableStateOf(false) }
+    val shareScope = androidx.compose.runtime.rememberCoroutineScope()
+    Row(
+        Modifier.fillMaxWidth().height(32.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Row(
+            Modifier.weight(1f),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (song?.isHighQuality == true) NeoChip("HQ 无损音质", accent = true)
+            val fmt = song?.format?.trim()?.uppercase().orEmpty()
+            if (fmt.isNotEmpty()) NeoChip(fmt)
+            val album = song?.album?.trim().orEmpty()
+            if (album.isNotEmpty()) {
+                Box(
+                    Modifier.weight(1f, fill = false).widthIn(max = 150.dp)
+                        .then(
+                            if (onOpenAlbum != null && song != null) Modifier.clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null
+                            ) { onOpenAlbum(song.albumId) }
+                            else Modifier
+                        )
+                ) { NeoChip(album) }
+            }
+        }
+        Spacer(Modifier.width(10.dp))
+        NeoCircleButton(
+            size = 32.dp, iconSize = 16.dp,
+            icon = if (liked) Icons.Filled.Favorite else Icons.Outlined.FavoriteBorder,
+            contentDescription = "收藏",
+            tint = if (liked) NeoColors.Accent else Color(0xFFA8ABB2),
+            onClick = {
+                liked = !liked
+                Toast.makeText(
+                    ctx,
+                    if (liked) "已收藏（本地标记，接口待接入）" else "已取消收藏",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        )
+        Spacer(Modifier.width(10.dp))
+        NeoCircleButton(
+            size = 32.dp, iconSize = 16.dp,
+            icon = Icons.Outlined.IosShare,
+            contentDescription = "分享",
+            pressTint = true,
+            onClick = {
+                if (song != null) {
+                    shareScope.launch {
+                        val ok = com.lianglei.nasmusic.player.SongShare.share(ctx, song) {
+                            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                                Toast.makeText(ctx, "正在下载，请稍等", Toast.LENGTH_LONG).show()
+                            }
+                        }
+                        if (!ok) Toast.makeText(ctx, "分享失败，请稍后再试", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        )
+    }
+}
+
+/**
+ * v1.6.7-ui1 当前歌词行：设计图底部居中那一句 + 下面一小段橙色刻度。
+ * 固定高度：没歌词时也占位，底部控件高度不跳（morph 封面落点按它算）。
+ */
+@Composable
+private fun PlayerCurrentLyricLine(lrcLines: List<LrcLine>) {
+    val pos by PlayerManager.positionMs.collectAsStateWithLifecycle()
+    // 同一时间戳的原文+翻译为一组，底部只取原文行，与上方歌词当前行一致
+    val mainLines = remember(lrcLines) {
+        lrcLines.filterIndexed { i, l -> i == 0 || l.time != lrcLines[i - 1].time }
+    }
+    val idx = remember(mainLines, pos) {
+        mainLines.indexOfLast { it.time <= pos }
+    }
+    val current = if (idx >= 0) mainLines[idx].text.trim() else ""
+    val next = if (idx + 1 in mainLines.indices) mainLines[idx + 1].text.trim() else ""
+    val prev = if (idx - 1 in mainLines.indices) mainLines[idx - 1].text.trim() else ""
+    Column(
+        Modifier.fillMaxWidth().height(88.dp).padding(top = 16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        Text(
+            prev,
+            color = Color.White.copy(alpha = 0.42f),
+            fontSize = 12.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Text(
+            if (current.isNotEmpty()) current else "♪",
+            color = Color.White.copy(alpha = if (current.isNotEmpty()) 0.85f else 0.35f),
+            fontSize = 13.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Text(
+            next,
+            color = Color.White.copy(alpha = 0.42f),
+            fontSize = 12.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Spacer(Modifier.height(4.dp))
+        Box(
+            Modifier
+                .width(22.dp)
+                .height(3.dp)
+                .background(NeoColors.Accent, RoundedCornerShape(2.dp))
+        )
+    }
+}
+
+/**
+ * 播放页底部操作行（v1.6.7-ui1 按设计图重做）：歌词 / 音效 / 投播 / 播放列表 / 定时，
+ * 图标 + 文字标签。歌词与投播先占位（歌词左滑封面看、投播等飞牛接口），其余接现有功能。
+ * 平板横屏 compact=true：只留图标并多一个「更多」（手机端更多已挪到顶部栏）。
  */
 @Composable
 private fun PlayerActionRow(
@@ -1242,53 +1547,55 @@ private fun PlayerActionRow(
     onEqualizer: () -> Unit,
     onOpenQueue: () -> Unit,
     onMore: () -> Unit,
+    compact: Boolean = false,
 ) {
-    // 5 items evenly weighted so center aligns with play button（对齐 Salt：图标 32dp，细线 Outlined 风格）
-    Row(Modifier.fillMaxWidth().height(48.dp), verticalAlignment = Alignment.CenterVertically) {
-        // 1) 播放模式：顺序播放(灰Repeat) → 列表循环(Repeat) → 单曲循环(RepeatOne) → 随机(Shuffle)
-        val modeIcon = when (playMode) {
-            PlayMode.SEQUENTIAL -> Icons.Outlined.Repeat
-            PlayMode.REPEAT_ALL -> Icons.Outlined.Repeat
-            PlayMode.REPEAT_ONE -> Icons.Outlined.RepeatOne
-            PlayMode.SHUFFLE -> Icons.Outlined.Shuffle
-        }
-        val modeTint = if (playMode == PlayMode.SEQUENTIAL) Color.White.copy(alpha = 0.35f) else Color.White
-        IconButton(onClick = { PlayerManager.cyclePlayMode() }, modifier = Modifier.weight(1f)) {
-            Icon(modeIcon, null, tint = modeTint, modifier = Modifier.size(32.dp))
-        }
-        // 2) 定时关闭：点击弹出时间选择器；已定时时再次点击取消
-        IconButton(onClick = onSleepClick, modifier = Modifier.weight(1f)) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                Icon(
-                    Icons.Outlined.Timer, null,
-                    tint = if (sleepUntil > 0L) Color.White else Color.White.copy(alpha = 0.85f),
-                    modifier = Modifier.size(32.dp)
+    val ctx = LocalContext.current
+    @Composable
+    fun RowScope.item(
+        icon: androidx.compose.ui.graphics.vector.ImageVector,
+        label: String,
+        active: Boolean = false,
+        onClick: () -> Unit,
+    ) {
+        Column(
+            Modifier
+                .weight(1f)
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onClick
                 )
-                if (sleepUntil > 0L) {
-                    Text(
-                        if (remainingSec >= 3600) "${remainingSec / 3600}h" else "${(remainingSec / 60).coerceAtLeast(1)}m",
-                        color = Color.White, fontSize = 9.sp, lineHeight = 10.sp
-                    )
-                }
-            }
+                .padding(vertical = 4.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Icon(
+                icon, label,
+                tint = if (active) NeoColors.Accent else Color(0xFFA8ABB2),
+                modifier = Modifier.size(if (compact) 28.dp else 22.dp)
+            )
         }
-        // 3) 均衡器：跳系统均衡器设置页
-        IconButton(onClick = onEqualizer, modifier = Modifier.weight(1f)) {
-            Icon(Icons.Outlined.Equalizer, null, tint = Color.White.copy(alpha = 0.85f), modifier = Modifier.size(32.dp))
-        }
-        // 4) 歌单
-        IconButton(onClick = onOpenQueue, modifier = Modifier.weight(1f)) {
-            Icon(Icons.Outlined.QueueMusic, null, tint = Color.White.copy(alpha = 0.85f), modifier = Modifier.size(32.dp))
-        }
-        // 5) 更多：歌曲信息等选项
-        IconButton(onClick = onMore, modifier = Modifier.weight(1f)) {
-            Icon(Icons.Outlined.MoreVert, null, tint = Color.White.copy(alpha = 0.85f), modifier = Modifier.size(32.dp))
+    }
+    Row(
+        Modifier.fillMaxWidth().height(if (compact) 48.dp else 0.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        if (compact) item(
+            Icons.Outlined.Timer,
+            if (sleepUntil > 0L) {
+                if (remainingSec >= 3600) "${remainingSec / 3600}h"
+                else "${(remainingSec / 60).coerceAtLeast(1)}m"
+            } else "定时",
+            active = sleepUntil > 0L,
+            onClick = onSleepClick
+        )
+        if (compact) {
+            item(Icons.Outlined.MoreVert, "更多", onClick = onMore)
         }
     }
 }
 
 /** v1.5.71 平板歌词窗口：五行行高（24sp 正文行盒 ≈31dp + 组末 27dp 间距 ≈58dp） */
-private val WIDE_LYRIC_LINE_H = 58.dp
+private val WIDE_LYRIC_LINE_H = 43.dp
 // v1.5.71-pad7：5 → 7。用户反馈这一块上下还有一两行的余量，左边"词 EMBEDDED"那条太靠上；
 // 窗口给到 7 行后整块自然变高（下方还有空间就长、没有就贴着可用高封顶），来源 chip 跟着被压下来。
 // 上限仍是"右栏给歌词留下的可用高"，不会挤到进度条。
@@ -1341,23 +1648,47 @@ private fun PlayerWideContent(
         val wideRowGap = MorphSpec.WideRowGap
         // 封面边长与 MorphPlayer 的 targetSide 同一个公式：宽度按半屏算，
         // 高度扣掉上下留白、「⌄」空带，以及底部那排按键
-        val wideSide = minOf(
-            (maxWidth / 2f) - MorphSpec.WidePagePad * 2,
-            maxHeight - MorphSpec.WidePagePad * 2 - wideRowH - wideRowGap,
-            maxHeight - MorphSpec.WideArrowBand * 2 - wideRowH - wideRowGap
-        ).coerceAtLeast(160.dp)
-        val widePairW = wideSide * 2 + MorphSpec.WideGap
-        val wideBlockH = wideSide + wideRowGap + wideRowH
+        // 新版：底部不再横排按键，控件收进右栏下半部，封面边长不再扣按键排高度
+        // 按设计图比例：封面图边长 ≈ 屏高 62% / 屏宽 38%，浮雕托盘比封面图大一圈
+        // （托盘图开口占 71.1%，托盘总宽 = 封面/0.711），左栏按托盘总宽占位，
+        // 右栏从托盘右缘之后开始，标题/歌词不侵入浮雕范围
+        val wideSide = minOf(maxHeight * 0.62f, maxWidth * 0.38f).coerceAtLeast(160.dp)
+        val trayW = wideSide / 0.711f
+        // 托盘图四周有约 8% 羽化透明边，真正看得见的浮雕只占图宽约 84%。
+        // 左栏按浮雕视觉宽占位（图本身居中溢出），整块居中后：
+        // 左边浮雕离屏左 = 右边内容离屏右，视觉留白对称，不再左边空右边挤
+        val trayBoxW = trayW * 0.84f
+        val rightW = (maxWidth - trayBoxW - MorphSpec.WideGap - MorphSpec.WidePagePad * 5)
+            .coerceAtLeast(240.dp)
+        val widePairW = trayBoxW + MorphSpec.WideGap + rightW
+        val wideBlockH = trayBoxW
         val wideTopGap = ((maxHeight - wideBlockH) / 2f).coerceAtLeast(0.dp)
+        // 点封面/歌词切换：全歌词 <-> 收缩七行+播放控件。collapse 0=全歌词 1=控件态，
+        // 歌词排版本身不动，只裁掉下方五行并淡入控件（当前行锚点两种状态同一位置）
+        var showControls by remember { mutableStateOf(true) }
+        val collapse = remember { Animatable(1f) }
+        LaunchedEffect(showControls) {
+            collapse.animateTo(
+                if (showControls) 1f else 0f,
+                tween(durationMillis = 420, easing = FastOutSlowInEasing)
+            )
+        }
 
-        Column(Modifier.width(widePairW)) {
-            Row(Modifier.width(widePairW).height(wideSide)) {
+        // 实机量得左留白仍比右宽约一截，整块再左移补偿托盘羽化边的视觉占位
+        Column(Modifier.width(widePairW).offset(x = (-12).dp)) {
+            Row(Modifier.width(widePairW).height(trayBoxW)) {
                 // ---------------- 左：封面（1:1 完整显示，不裁切、不铺满；尺寸保持不变） ----------------
+                Box(Modifier.width(trayBoxW).height(trayBoxW), contentAlignment = Alignment.Center) {
                 Box(
                     // v1.5.71-pad6：把这一格的实测矩形回填给 morph —— 封面就画在这一格上，
                     // 于是"右栏底边（时间那一行）"和"封面底边"永远同一条线，两套公式各算各的不会再差一条系统栏。
                     // 只在整页展开、静止时量：收起/拖动过程里这一格是被压扁的，量到的不是页面态的位置
-                    Modifier.size(wideSide).onGloballyPositioned { c ->
+                    Modifier.size(wideSide)
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null
+                        ) { showControls = !showControls }
+                        .onGloballyPositioned { c ->
                         val b = c.boundsInRoot()
                         val full = PlayerPage.fullHeightPx
                         if (b.width > 240f && full > 0f && !PlayerPage.gestureActive &&
@@ -1370,6 +1701,7 @@ private fun PlayerWideContent(
                     contentAlignment = Alignment.Center
                 ) {
                     val coverPainter = rememberAsyncImagePainter(model = coverModel)
+                val trayBitmap = ImageBitmap.imageResource(R.drawable.tray_neumorphic)
                     var lastCoverPainter by remember { mutableStateOf<Painter?>(null) }
                     val coverLoaded = coverPainter.state is AsyncImagePainter.State.Success
                     if (coverLoaded) lastCoverPainter = coverPainter
@@ -1379,13 +1711,25 @@ private fun PlayerWideContent(
                             contentDescription = null,
                             contentScale = ContentScale.Fit,
                             modifier = Modifier.fillMaxSize()
+                                .border(
+                                    1.2.dp,
+                                    NeoColors.Accent.copy(alpha = 0.9f),
+                                    RoundedCornerShape(MorphSpec.WideCoverRadius)
+                                )
                                 .clip(RoundedCornerShape(MorphSpec.WideCoverRadius))
                         )
                     }
                 }
+                }
                 Spacer(Modifier.width(MorphSpec.WideGap))
-                // ---------------- 右：标题 + 歌词 + 进度（整块与封面同宽同高，常驻显示） ----------------
-                Column(Modifier.size(wideSide)) {
+                // ---------------- 右：标题 + 歌词 + 控件（高与封面图同高，宽占剩余） ----------------
+                Column(
+                    Modifier.width(rightW).height(trayBoxW)
+                        // 展开/收起动画中右栏元素不提前露：接近全开才淡入
+                        .graphicsLayer {
+                            alpha = ((PlayerPage.progress - 0.7f) / 0.3f).coerceIn(0f, 1f); clip = false
+                        }
+                ) {
                     // morph 模式下这两行文字由外面那个节点画（同一个"标题"从小字长大），
                     // 这里留着占位、透明度归零，右栏的行高与下方歌词位置都不变
                     Column(
@@ -1426,12 +1770,46 @@ private fun PlayerWideContent(
                         )
                     }
                     Spacer(Modifier.height(6.dp))
-                    // v1.5.71：歌词只留"五行窗口"（当前句在正中、上下各两行），窗口比剩余空间矮时居中留白，
-                    // 不再把十几行全铺满（用户要求少展示几行，但不少于三行）
+                    // 歌词区占满右栏剩余高（与封面同高对齐）。两种状态同一排版：
+                    // 当前行锚定在歌词区顶部往下第 4 行（上方 3 行），全歌词时下方铺满到封面底边；
+                    // 点封面/歌词后下方五行从下往上收起（裁剪高度动画），空出区域淡入播放控件。
                     BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
-                        val lyricWindowH = minOf(maxHeight, WIDE_LYRIC_LINE_H * WIDE_LYRIC_LINES.toFloat())
-                        Box(Modifier.fillMaxWidth().height(lyricWindowH).align(Alignment.Center)) {
-                            // 字号按大屏放大到 24sp（手机端仍 20sp）；锚点上提半行 → 当前句正中
+                        val lyricAreaH = maxHeight
+                        // 收缩态可见七行；控件区 = 歌词区剩余高
+                        val collapsedLyricH = WIDE_LYRIC_LINE_H * WIDE_LYRIC_LINES.toFloat()
+                        Box(
+                            Modifier.fillMaxSize()
+                                .drawWithContent {
+                                    val reveal = lyricAreaH.toPx() -
+                                        (lyricAreaH - collapsedLyricH).toPx() * collapse.value
+                                    clipRect(bottom = reveal) { this@drawWithContent.drawContent() }
+                                }
+                                // 轻点歌词切换状态：只观察不消费，不影响歌词上下滑动浏览
+                                .pointerInput(Unit) {
+                                    awaitPointerEventScope {
+                                        var downPos: Offset? = null
+                                        var downTime = 0L
+                                        while (true) {
+                                            val event = awaitPointerEvent(
+                                                androidx.compose.ui.input.pointer.PointerEventPass.Initial
+                                            )
+                                            val change = event.changes.firstOrNull()
+                                            if (change != null) {
+                                                if (change.pressed && downPos == null) {
+                                                    downPos = change.position
+                                                    downTime = change.uptimeMillis
+                                                } else if (!change.pressed && downPos != null) {
+                                                    val moved = (change.position - downPos!!).getDistance()
+                                                    if (moved < 24f &&
+                                                        change.uptimeMillis - downTime < 400
+                                                    ) showControls = !showControls
+                                                    downPos = null
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                        ) {
                             LyricPanelContent(
                                 lrcLines = lrcLines,
                                 lyricSource = lyricSource,
@@ -1442,42 +1820,42 @@ private fun PlayerWideContent(
                                 onSelectSource = onSelectSource,
                                 onRefreshOnline = onRefreshOnline,
                                 lyricFontSp = 24.sp,
-                                lyricAnchorUpDp = WIDE_LYRIC_LINE_H / 2f,
-                                // v1.5.71：平板右栏不再留 24dp 左边距，歌词与上方"背包"标题左对齐
+                                // 当前行锚点：歌词区顶往下 3 行（上方留 3 行），两种状态不变
+                                lyricAnchorUpDp = (lyricAreaH / 2f - WIDE_LYRIC_LINE_H * 3f).coerceAtLeast(0.dp),
                                 lyricSidePad = 0.dp,
+                                lyricGroupGapDp = 12.dp,
                             )
                         }
+                        // 播放控件：收缩后在空出的下半部淡入，底边与封面底边齐平
+                        if ((collapse.value > 0.01f || showControls) && PlayerPage.progress > 0.85f) {
+                            Column(
+                                Modifier.fillMaxWidth().align(Alignment.BottomCenter)
+                                    .graphicsLayer { alpha = (collapse.value * 1.8f).coerceIn(0f, 1f); clip = false }
+                            ) {
+                                Box {
+                                    PlayerProgressRow(timeBottomNudge = 0.dp)
+                                }
+                                Box {
+                                    PlayerControlsRow(playMode = playMode, compact = true, onOpenQueue = onOpenQueue)
+                                }
+                                Box {
+                                PlayerActionRow(
+                                    playMode = playMode,
+                                    sleepUntil = sleepUntil,
+                                    remainingSec = remainingSec,
+                                    onSleepClick = onSleepClick,
+                                    onEqualizer = onEqualizer,
+                                    onOpenQueue = onOpenQueue,
+                                    onMore = onMore,
+                                    compact = true,
+                                )
+                                }
+                            }
+                        }
                     }
-                    Spacer(Modifier.height(4.dp))
-                    // 时间那一行压到与封面底边齐平（补掉字形下伸部那点空隙）
-                    PlayerProgressRow(timeBottomNudge = 3.dp)
                 }
             }
 
-            // ---------------- 方形对下面那一排按键 ----------------
-            // 左段（与封面同宽）5 个功能键：播放模式 / 定时 / 均衡器 / 歌单 / 更多；
-            // 右段（与右栏同宽）三个走带键：上一首 / 播放暂停 / 下一首
-            Spacer(Modifier.height(wideRowGap))
-            Row(
-                Modifier.width(widePairW).height(wideRowH),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Box(Modifier.width(wideSide).height(wideRowH), contentAlignment = Alignment.Center) {
-                    PlayerActionRow(
-                        playMode = playMode,
-                        sleepUntil = sleepUntil,
-                        remainingSec = remainingSec,
-                        onSleepClick = onSleepClick,
-                        onEqualizer = onEqualizer,
-                        onOpenQueue = onOpenQueue,
-                        onMore = onMore,
-                    )
-                }
-                Spacer(Modifier.width(MorphSpec.WideGap))
-                Box(Modifier.width(wideSide).height(wideRowH), contentAlignment = Alignment.Center) {
-                    PlayerControlsRow()
-                }
-            }
         }
 
         // 左上角「⌄」：横在封面上方那条空带里、靠上放（图标中心落在空带上三分之一处），
@@ -1495,7 +1873,7 @@ private fun PlayerWideContent(
             Icon(
                 Icons.Filled.KeyboardArrowDown,
                 contentDescription = "收起播放页",
-                tint = Color.White.copy(alpha = 0.9f),
+                tint = Color(0xFFA8ABB2),
                 modifier = Modifier.size(36.dp)
             )
         }
@@ -2211,20 +2589,22 @@ half4 main(float2 fragCoord) {
 
 @Composable
 fun SmokeBackdrop(palette: List<Color>, running: Boolean, centerFill: Color = Color(0xFF2A2A2E)) {
-    // phase = 累计秒数。只在 Canvas 绘制里读，推进它只重绘背景层。
-    val phase = remember { Animatable(0f) }
+    // v1.6.1：相位改成播放页与队列页共享的同一个时钟。
+    // 队列页那层毛玻璃后面要透出"和播放页同一张烟"，两个 SmokeBackdrop 各推一份相位
+    // 必然对不上（谁先组合谁先跑），玻璃一动就能看出背后是另一张图。
+    // 每个实例按同一个绝对时间算相位（而不是自己往上累加），谁在推都一样、停了也不会卡住别人。
+    val phase = PlayerPage.smokePhase
     LaunchedEffect(running) {
         if (!running) return@LaunchedEffect
-        var last = withFrameNanos { it }
+        // 以"当前相位"为基准换算起点，保证这层接过时钟时画面不跳
+        val base = withFrameNanos { it } - (phase.value * 1e9f).toLong()
         var frame = 0
         while (true) {
             val now = withFrameNanos { it }
-            val dt = (now - last).toFloat() / 1e9f
-            last = now
             frame++
             // 30fps 推进：墨水流动极慢，30fps 与 60fps 肉眼无差，着色成本减半
             if (frame % 2 == 0) {
-                phase.snapTo((phase.value + dt) % 100000f)
+                phase.snapTo(((now - base) / 1e9f) % 100000f)
             }
         }
     }
@@ -2430,8 +2810,8 @@ internal fun TrackInfoSheet(
     // v1.5.80：艺术家 / 专辑两行可点，点了跳到对应的艺术家页 / 专辑页
     onOpenArtist: ((String) -> Unit)? = null,
     onOpenAlbum: ((Long) -> Unit)? = null,
-    // v1.5.81：评论行可点，点进去是这首歌在 QQ 音乐的评论列表（参数是 songid）
-    onOpenComments: ((String) -> Unit)? = null,
+    // v1.5.81：评论行可点，点进去是这首歌在 QQ 音乐的评论列表（参数是 songid + 评论数）
+    onOpenComments: ((String, Int) -> Unit)? = null,
 ) {
     var info by remember { mutableStateOf<com.lianglei.nasmusic.data.TrackInfo?>(null) }
     LaunchedEffect(song.id) {
@@ -2466,8 +2846,17 @@ internal fun TrackInfoSheet(
         )
     }
     var dismissing by remember { mutableStateOf(false) }
-    var panelH by remember { mutableFloatStateOf(0f) } // 面板自然高度 px（自身 onSizeChanged 回报）
-    val panelHState = rememberUpdatedState(panelH)
+    // 二段式：一段高度 = 把手标题 + 标题/艺术家/专辑/评论 + 永久删除 + 底部留白（各块 onSizeChanged 实测）
+    var headerH by remember { mutableFloatStateOf(0f) }
+    var stage1RowsH by remember { mutableFloatStateOf(0f) }
+    var deleteH by remember { mutableFloatStateOf(0f) }
+    val bottomPadPx = with(LocalDensity.current) { 24.dp.toPx() }
+    val stage1H = headerH + stage1RowsH + deleteH + bottomPadPx
+    val stage1HState = rememberUpdatedState(stage1H)
+    val headerHState = rememberUpdatedState(headerH)
+    val stage1RowsHState = rememberUpdatedState(stage1RowsH)
+    val deleteHState = rememberUpdatedState(deleteH)
+    var expanded by remember { mutableStateOf(false) } // false=一段，true=二段全屏
     val sheetH = remember { Animatable(0f) }           // 当前露出高度 px，0 = 全收起
     val scope = rememberCoroutineScope()
     val density = LocalDensity.current
@@ -2485,14 +2874,33 @@ internal fun TrackInfoSheet(
                 onDone?.invoke()
             }
         }
-        fun dismiss() {
+        // 松手后带初速度的弹簧动画：面板以手指松开时的速度继续走，不从静止重新加速
+        fun animateSheetSpring(target: Float, initialVelocity: Float, onDone: (() -> Unit)? = null) {
+            sheetJob?.cancel()
+            sheetJob = scope.launch {
+                sheetH.animateTo(
+                    target,
+                    animationSpec = spring(
+                        dampingRatio = Spring.DampingRatioNoBouncy,
+                        stiffness = Spring.StiffnessMediumLow
+                    ),
+                    initialVelocity = initialVelocity
+                )
+                onDone?.invoke()
+            }
+        }
+        fun dismiss(initialVelocity: Float = 0f) {
             if (!dismissing) {
                 dismissing = true
                 // 面板由 MorphPlayerHost 在封面之后画（盖住封面），不能先把
                 // sheetOpen 置 false——那等于把正在下滑的面板当场拆掉。
                 // 收起结束再通过 onDismiss() 交回状态。
-                val ratio = (sheetH.value / panelHState.value.coerceAtLeast(1f)).coerceIn(0f, 1f)
-                animateSheet(0f, (240f * ratio).coerceIn(120f, 240f)) { onDismiss() }
+                if (initialVelocity != 0f) {
+                    animateSheetSpring(0f, initialVelocity) { onDismiss() }
+                } else {
+                    val ratio = (sheetH.value / stage1HState.value.coerceAtLeast(1f)).coerceIn(0f, 1f)
+                    animateSheet(0f, (240f * ratio).coerceIn(120f, 240f)) { onDismiss() }
+                }
             }
         }
         // v1.5.80：点「艺术家」/「专辑」行——面板先收回、再交出去跳转。
@@ -2500,7 +2908,7 @@ internal fun TrackInfoSheet(
         fun dismissThen(action: () -> Unit) {
             if (dismissing) return
             dismissing = true
-            val ratio = (sheetH.value / panelHState.value.coerceAtLeast(1f)).coerceIn(0f, 1f)
+            val ratio = (sheetH.value / stage1HState.value.coerceAtLeast(1f)).coerceIn(0f, 1f)
             animateSheet(0f, (160f * ratio).coerceIn(90f, 160f)) {
                 onDismiss()
                 action()
@@ -2510,14 +2918,12 @@ internal fun TrackInfoSheet(
         // 若 info 到达让高度微调（长目录换行之类），弹完再补一小段跟上，
         // 不停在半截。
         LaunchedEffect(Unit) {
-            while (panelHState.value <= 1f) withFrameNanos { }
-            animateSheet(panelHState.value, 320f) {
-                if (!dismissing &&
-                    kotlin.math.abs(sheetH.value - panelHState.value) > 2f
-                ) {
-                    animateSheet(panelHState.value, 180f)
-                }
-            }
+            // 等三块都量到真实高度再起步：stage1H 初始只有底部留白那一截，
+            // 拿它当目标面板只会在底部冒个小头
+            while (headerHState.value <= 1f || stage1RowsHState.value <= 1f ||
+                deleteHState.value <= 1f
+            ) withFrameNanos { }
+            animateSheet(stage1HState.value, 320f)
         }
         // 返回键：一次返回直接平滑收起关闭
         BackHandler { dismiss() }
@@ -2526,7 +2932,7 @@ internal fun TrackInfoSheet(
             Box(
                 Modifier.fillMaxSize()
                     .graphicsLayer {
-                        val ratio = (sheetH.value / panelHState.value.coerceAtLeast(1f))
+                        val ratio = (sheetH.value / stage1HState.value.coerceAtLeast(1f))
                             .coerceIn(0f, 1f)
                         alpha = 0.45f * ratio
                     }
@@ -2536,55 +2942,70 @@ internal fun TrackInfoSheet(
             // 面板：高度 = 内容自然高度（最多 92% 屏高），弹起/跟手/收起只改合成位移（translationY）。
             // v1.5.75：信息行改成内部滚动 + 底部按钮固定，长标题/长目录再也不会把
             // 【永久删除】挤扁挤没；内容不需要滚动时，整块面板依旧可以拖着收起。
-            val infoScroll = rememberScrollState()
-            val canScroll = infoScroll.maxValue > 0
-            // 面板拖拽手势（往下拖过屏高 1/8 松手即收起）
+            // 面板拖拽手势：一段上滑过屏高 1/8 松手展开二段全屏；下滑过 1/8 整块收回（不分段）
             fun sheetDrag(): Modifier = Modifier.pointerInput(screenH) {
                 var dragStart = 0f
+                // 速度采样：(时间ms, sheetH)，松手时取最近 100ms 算速度
+                val samples = mutableListOf<Pair<Long, Float>>()
                 detectVerticalDragGestures(
                     onDragStart = {
                         sheetJob?.cancel()
                         dragStart = sheetH.value
+                        samples.clear()
+                        samples.add(System.currentTimeMillis() to sheetH.value)
                     },
                     onVerticalDrag = { _, dy ->
-                        val target = (sheetH.value - dy)
-                            .coerceIn(0f, panelHState.value.coerceAtLeast(1f))
+                        val target = (sheetH.value - dy).coerceIn(0f, screenH)
                         scope.launch { sheetH.snapTo(target) }
+                        samples.add(System.currentTimeMillis() to target)
+                        while (samples.size > 2 &&
+                            samples.last().first - samples.first().first > 100
+                        ) samples.removeAt(0)
                     },
                     onDragEnd = {
                         if (dismissing) return@detectVerticalDragGestures
-                        val down = dragStart - sheetH.value // 手指净往下挪了多少 px
-                        if (down >= screenH * closeFraction) dismiss()
-                        else animateSheet(panelHState.value, 200f)
+                        val moved = sheetH.value - dragStart // >0 手指净往上，<0 净往下
+                        // 松手速度 px/s（>0 面板往上展开方向）
+                        val velocity = if (samples.size >= 2) {
+                            val (t0, v0) = samples.first()
+                            val (t1, v1) = samples.last()
+                            if (t1 > t0) (v1 - v0) / (t1 - t0) * 1000f else 0f
+                        } else 0f
+                        when {
+                            moved <= -screenH * closeFraction -> dismiss(velocity)
+                            !expanded && moved >= screenH * closeFraction -> {
+                                expanded = true
+                                animateSheetSpring(screenH, velocity)
+                            }
+                            else -> animateSheetSpring(
+                                if (expanded) screenH else stage1HState.value, velocity
+                            )
+                        }
                     },
                     onDragCancel = {
-                        if (!dismissing) animateSheet(panelHState.value, 200f)
+                        if (!dismissing) animateSheet(
+                            if (expanded) screenH else stage1HState.value, 200f
+                        )
                     }
                 )
             }
             Surface(
                 Modifier.align(Alignment.BottomCenter)
                     .fillMaxWidth()
-                    .heightIn(max = with(density) { (screenH * 0.92f).toDp() })
-                    .onSizeChanged {
-                        val h = it.height.toFloat()
-                        if (kotlin.math.abs(h - panelH) > 1f) panelH = h
-                    }
+                    .fillMaxHeight()
                     .graphicsLayer {
-                        translationY = if (panelH > 1f) panelH - sheetH.value else screenH
+                        translationY = screenH - sheetH.value
                     }
                     .clip(RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp))
-                    // 内容可滚动时整块不吃手势（否则想滚信息就变成拖面板），
-                    // 收起手势保留在顶部把手/标题那一条上
-                    .then(if (canScroll) Modifier else sheetDrag()),
-                color = Color(0xFF26282F),
+                    .then(sheetDrag()),
+                color = Color(0xFF23242A),
                 shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)
             ) {
                 Column(Modifier.fillMaxWidth()) {
                     // 顶部：拖拽把手 + 标题（固定不滚动，永远可拖）
                     Column(
                         Modifier.fillMaxWidth()
-                            .then(if (canScroll) sheetDrag() else Modifier)
+                            .onSizeChanged { headerH = it.height.toFloat() }
                             .padding(start = 24.dp, end = 24.dp, top = 14.dp)
                     ) {
                         Box(
@@ -2601,11 +3022,10 @@ internal fun TrackInfoSheet(
                             fontWeight = FontWeight.Bold
                         )
                     }
-                    // 中间：信息行。内容超出时在剩余高度里滚动，绝不往下挤按钮
+                    // 一段信息行：标题/艺术家/专辑/评论
                     Column(
                         Modifier.fillMaxWidth()
-                            .weight(1f, fill = false)
-                            .verticalScroll(infoScroll)
+                            .onSizeChanged { stage1RowsH = it.height.toFloat() }
                             .padding(start = 24.dp, end = 24.dp, top = 8.dp)
                     ) {
                         val commentHit = commentResult as? com.lianglei.nasmusic.data.QQCommentResult.Found
@@ -2613,8 +3033,10 @@ internal fun TrackInfoSheet(
                             null -> stringResource(R.string.comment_count_loading)
                             is com.lianglei.nasmusic.data.QQCommentResult.Found ->
                                 stringResource(R.string.comment_count_value, comment.count)
+                            // v1.6.3：QQ 库里没匹配到这首 → 显示「—」。
+                            // 以前这里写 0，看起来像"确认没有评论"，其实只是没查到
                             com.lianglei.nasmusic.data.QQCommentResult.NotFound ->
-                                stringResource(R.string.comment_count_value, 0)
+                                stringResource(R.string.comment_count_unknown)
                             com.lianglei.nasmusic.data.QQCommentResult.Failed ->
                                 stringResource(R.string.comment_count_unknown)
                         }
@@ -2622,7 +3044,7 @@ internal fun TrackInfoSheet(
                         val onCommentClick: (() -> Unit)? = if (
                             onOpenComments != null && commentHit != null && commentHit.count > 0
                         ) {
-                            { dismissThen { onOpenComments(commentHit.qqId) } }
+                            { dismissThen { onOpenComments(commentHit.qqId, commentHit.count) } }
                         } else null
                         TrackInfoRows(
                             song = song,
@@ -2635,10 +3057,41 @@ internal fun TrackInfoSheet(
                             onOpenAlbum = if (onOpenAlbum == null) null else { albumId ->
                                 dismissThen { onOpenAlbum(albumId) }
                             },
+                            stage = 1,
                         )
                     }
-                    // 底部：固定在这里的【永久删除】（红底白字）
-                    Column(Modifier.fillMaxWidth().padding(start = 24.dp, end = 24.dp)) {
+                    // 二段信息行：高度 = 展开量（sheetH - 一段高），一段时为 0 不显示；
+                    // 展开时这块长高把删除按钮往下推，面板同时上移，删除按钮屏幕位置不动。
+                    // 高度在 layout 阶段读 sheetH，不进组合阶段——动画每帧只重排这一小块，
+                    // 不重组整个面板（之前组合阶段读值，松手展开时整块重组掉帧）
+                    Column(
+                        Modifier.fillMaxWidth()
+                            .clipToBounds()
+                            .layout { measurable, constraints ->
+                                val reveal = (sheetH.value - stage1HState.value)
+                                    .coerceIn(0f, screenH).toInt()
+                                val placeable = measurable.measure(
+                                    constraints.copy(minHeight = 0, maxHeight = Int.MAX_VALUE)
+                                )
+                                layout(placeable.width, reveal) {
+                                    placeable.place(0, 0)
+                                }
+                            }
+                            .padding(start = 24.dp, end = 24.dp)
+                    ) {
+                        TrackInfoRows(
+                            song = song,
+                            it = info ?: placeholder,
+                            stage = 2,
+                        )
+                    }
+                    // 【永久删除】（红底白字）：一段时紧跟评论行下方露出，展开二段位置不动
+                    Column(
+                        Modifier.fillMaxWidth()
+                            .background(Color(0xFF23242A))
+                            .onSizeChanged { deleteH = it.height.toFloat() }
+                            .padding(start = 24.dp, end = 24.dp)
+                    ) {
                         SongDeleteSection(song = song, ctx = ctx, onDeleted = { dismiss() })
                     }
                     Spacer(Modifier.height(24.dp))
@@ -2657,7 +3110,19 @@ private fun ColumnScope.TrackInfoRows(
     onOpenComments: (() -> Unit)? = null,
     onOpenArtist: ((String) -> Unit)? = null,
     onOpenAlbum: ((Long) -> Unit)? = null,
+    stage: Int = 1,
 ) {
+    if (stage == 2) {
+        TrackInfoRow(stringResource(R.string.info_label_source), it.source)
+        TrackInfoRow(stringResource(R.string.info_label_playcount), it.playCount.toString())
+        TrackInfoRow(stringResource(R.string.info_label_duration), it.durationText)
+        TrackInfoRow(stringResource(R.string.info_label_bitrate), it.bitrateText)
+        TrackInfoRow(stringResource(R.string.info_label_samplerate), it.sampleRateText)
+        TrackInfoRow(stringResource(R.string.info_label_size), it.sizeText)
+        TrackInfoRow(stringResource(R.string.info_label_format), it.formatText)
+        TrackInfoRow(stringResource(R.string.info_label_dir), it.directory.ifEmpty { "—" })
+        return
+    }
     TrackInfoRow(stringResource(R.string.info_label_title), it.title)
     // v1.5.80：艺术家 / 专辑两行做成可点——跳去艺术家分类里这位艺术家的页面、
     // 专辑分类里这张专辑的页面。名字为空（没有归属）时不给点，避免跳到空页面。
@@ -2682,14 +3147,6 @@ private fun ColumnScope.TrackInfoRows(
     // v1.5.81：专辑下方多一行「评论」，值是从 QQ 音乐查到的评论数。查到有评论时可点，
     // 点进评论查看页；没查到 / 0 条就是纯文本行。
     TrackInfoRow(stringResource(R.string.info_label_comment), commentText.ifEmpty { "—" }, onClick = onOpenComments)
-    TrackInfoRow(stringResource(R.string.info_label_source), it.source)
-    TrackInfoRow(stringResource(R.string.info_label_playcount), it.playCount.toString())
-    TrackInfoRow(stringResource(R.string.info_label_duration), it.durationText)
-    TrackInfoRow(stringResource(R.string.info_label_bitrate), it.bitrateText)
-    TrackInfoRow(stringResource(R.string.info_label_samplerate), it.sampleRateText)
-    TrackInfoRow(stringResource(R.string.info_label_size), it.sizeText)
-    TrackInfoRow(stringResource(R.string.info_label_format), it.formatText)
-    TrackInfoRow(stringResource(R.string.info_label_dir), it.directory.ifEmpty { "—" })
 }
 
 // v1.5.73-cold3：TrackInfoRow 的定义在改写 TrackInfoContent 时被一起删掉了，补回来（原来那一版）
@@ -2705,7 +3162,15 @@ private fun TrackInfoRow(label: String, value: String, onClick: (() -> Unit)? = 
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(label, color = Color.White.copy(alpha = 0.6f), fontSize = 14.sp, modifier = Modifier.width(76.dp))
-        Text(value, color = Color.White, fontSize = 14.sp, modifier = Modifier.weight(1f))
+        Box(Modifier.weight(1f)) {
+            com.lianglei.nasmusic.ui.MarqueeOnceText(
+                text = value,
+                color = Color.White,
+                fontSize = 14.sp,
+                active = true,
+                restartKey = value,
+            )
+        }
         if (onClick != null) {
             Icon(
                 Icons.AutoMirrored.Filled.KeyboardArrowRight,
@@ -2723,29 +3188,107 @@ private fun TrackInfoRow(label: String, value: String, onClick: (() -> Unit)? = 
  * 拆成独立组件后，每次 tick 只重组本组件（Slider + 两个时间文本），
  * 封面/标题/背景/歌词面板不动 → 滑入动画与运行中都不掉帧。
  */
+/**
+ * v1.6.7-ui2 自定义进度条（设计图版式）：8dp 粗橙轨 + 发光圆钮，
+ * 不再用 Material Slider 的细轨大球。点按跳播、拖动预览、松手 seek。
+ */
 @Composable
 private fun PlayerProgressRow(
-    // v1.5.71：时间那一行往下压一点。文字盒子的底边 = 行盒底边，但字形本身离盒底还差一个
-    // 下伸部（13sp ≈ 3dp），所以盒底对齐封面底边时，看着数字还是高了那么一点；
-    // 平板右栏要把时间压在封面底边上，就补这个差值。手机不动。
     timeBottomNudge: Dp = 0.dp,
 ) {
     val pos by PlayerManager.positionMs.collectAsStateWithLifecycle()
     val dur by PlayerManager.durationMs.collectAsStateWithLifecycle()
-    Slider(
-        value = pos.toFloat().coerceIn(0f, dur.coerceAtLeast(1L).toFloat()),
-        onValueChange = { PlayerManager.seekTo(it.roundToLong()) },
-        valueRange = 0f..dur.coerceAtLeast(1L).toFloat(),
-        colors = SliderDefaults.colors(
-            thumbColor = Color.White,
-            activeTrackColor = Color.White,
-            inactiveTrackColor = Color.White.copy(alpha = 0.3f)
-        )
-    )
-    Row(Modifier.fillMaxWidth().offset(y = timeBottomNudge)) {
-        Text(fmtTime(pos), color = Color.White.copy(alpha = 0.8f), fontSize = 13.sp)
-        Spacer(Modifier.weight(1f))
-        Text(fmtTime(dur), color = Color.White.copy(alpha = 0.8f), fontSize = 13.sp)
+    var dragFrac by remember { mutableStateOf<Float?>(null) }
+    val grooveBitmap = ImageBitmap.imageResource(R.drawable.progress_groove)
+    val fillBitmap = ImageBitmap.imageResource(R.drawable.progress_fill)
+    val thumbBitmap = ImageBitmap.imageResource(R.drawable.progress_thumb)
+    val frac = dragFrac ?: if (dur > 0L) (pos.toFloat() / dur.toFloat()).coerceIn(0f, 1f) else 0f
+    Column {
+        BoxWithConstraints(
+            Modifier
+                .fillMaxWidth()
+                .height(28.dp)
+                .pointerInput(dur) {
+                    detectTapGestures { off ->
+                        if (dur > 0L) {
+                            val f = (off.x / size.width.toFloat()).coerceIn(0f, 1f)
+                            PlayerManager.seekTo((f * dur).roundToLong())
+                        }
+                    }
+                }
+                .pointerInput(dur) {
+                    detectDragGestures(
+                        onDragStart = { off ->
+                            dragFrac = (off.x / size.width.toFloat()).coerceIn(0f, 1f)
+                        },
+                        onDrag = { change, _ ->
+                            dragFrac = (change.position.x / size.width.toFloat()).coerceIn(0f, 1f)
+                            change.consume()
+                        },
+                        onDragEnd = {
+                            val f = dragFrac
+                            if (f != null && dur > 0L) {
+                                PlayerManager.seekTo((f * dur).roundToLong())
+                            }
+                            dragFrac = null
+                        },
+                        onDragCancel = { dragFrac = null }
+                    )
+                },
+            contentAlignment = Alignment.CenterStart
+        ) {
+            // 凹槽 + 已播填充：美术资源（打光烘焙在图里），填充按进度裁剪
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .height(14.dp)
+                    .align(Alignment.CenterStart)
+                    .drawBehind {
+                        drawImage(
+                            image = grooveBitmap,
+                            dstSize = androidx.compose.ui.unit.IntSize(
+                                size.width.roundToInt(), size.height.roundToInt()
+                            ),
+                            filterQuality = FilterQuality.High
+                        )
+                        if (frac > 0f) {
+                            clipRect(right = 34.dp.toPx() * 0.3375f + 12.dp.toPx() + (size.width - 34.dp.toPx() * 0.675f - 12.dp.toPx()) * frac) {
+                                drawImage(
+                                    image = fillBitmap,
+                                    dstSize = androidx.compose.ui.unit.IntSize(
+                                        size.width.roundToInt(), size.height.roundToInt()
+                                    ),
+                                    filterQuality = FilterQuality.High
+                                )
+                            }
+                        }
+                        // 光泽圆钮（美术资源，球体占图宽 67.5%，设计图直径约 23dp）
+                        val thumbSide = 34.dp.toPx()
+                        drawImage(
+                            image = thumbBitmap,
+                            dstOffset = androidx.compose.ui.unit.IntOffset(
+                                (thumbSide * 0.3375f + 12.dp.toPx() + (size.width - thumbSide * 0.675f - 12.dp.toPx()) * frac - thumbSide / 2f).roundToInt(),
+                                ((size.height - thumbSide) / 2f).roundToInt()
+                            ),
+                            dstSize = androidx.compose.ui.unit.IntSize(
+                                thumbSide.roundToInt(), thumbSide.roundToInt()
+                            ),
+                            filterQuality = FilterQuality.High
+                        )
+                    }
+            )
+        }
+        Row(Modifier.fillMaxWidth().offset(y = timeBottomNudge)) {
+            val shownPos = if (dragFrac != null && dur > 0L) (frac * dur).roundToLong() else pos
+            Text(fmtTime(shownPos), color = Color.White.copy(alpha = 0.8f), fontSize = 12.sp)
+            Spacer(Modifier.weight(1f))
+            // 设计图右侧是「-剩余 总时长」
+            Text(
+                "-${fmtTime((dur - shownPos).coerceAtLeast(0L))}  ${fmtTime(dur)}",
+                color = Color.White.copy(alpha = 0.8f),
+                fontSize = 12.sp
+            )
+        }
     }
 }
 
@@ -2768,7 +3311,9 @@ private fun LyricPanelContent(
     lyricFontSp: TextUnit = 20.sp,
     lyricAnchorUpDp: Dp = 106.dp,
     // v1.5.71：歌词左右内缩量。手机保持 24dp；平板右栏传 0，歌词与上方标题左对齐
-    lyricSidePad: Dp = 24.dp,
+    lyricSidePad: Dp = 0.dp,
+    // 组末间距：手机 27dp 不变；平板新版行距收紧传 12dp
+    lyricGroupGapDp: Dp = 27.dp,
 ) {
     val pos by PlayerManager.positionMs.collectAsStateWithLifecycle()
     // 歌词整体时间校准（v1.5.55）：正=歌词提前，负=延后；作用于当前句判定与逐字扫色
@@ -2797,7 +3342,7 @@ private fun LyricPanelContent(
     var userTouching by remember { mutableStateOf(false) }
 
     // 底部来源 chip 悬浮条预留高度：LazyColumn 底部内缩该高度，歌词视口不进入 chip 条带，从布局上杜绝穿字重叠（v1.5.44）
-    val chipReserveDp = 36.dp
+    val chipReserveDp = if (lyricFontSp < 24.sp) 56.dp else 36.dp
     // v1.5.49：当前高亮句锚点从视口正中向上提“两行歌词”的距离（用户反馈不要放在正中间）。
     // 单行歌词步进 ≈ 正文行盒(~26dp @20sp) + 组末 27dp 间距 ≈ 53dp，两行约 106dp；
     // v1.5.58 起该值改为函数参数（lyricAnchorUpDp，默认 106dp，平板横屏按 24sp 字号传 126dp）。
@@ -2811,7 +3356,7 @@ private fun LyricPanelContent(
         }
         val halfPadDp = viewportH * 0.5f
         val topPadDp = (halfPadDp - lyricAnchorUpDp).coerceAtLeast(0.dp)
-        val bottomPadDp = halfPadDp + lyricAnchorUpDp
+        val bottomPadDp = (halfPadDp + lyricAnchorUpDp).coerceAtLeast(0.dp)
         // 单一跟随 effect：歌词列表变化（切歌/换源）瞬时居中；同歌跨句时若手指正按在列表上则不打断，
         // 否则平滑把当前组滚到视口正中。key 不含 userTouching：松手本身不触发回中（保留手动浏览），只在下一句判定。
         LaunchedEffect(lrcLines, activeGroupIdx, lyricGroups.size) {
@@ -3015,7 +3560,7 @@ private fun LyricPanelContent(
                         }
                         } // 闭合当前句轻微上移 Box
                         // 间距：日文行后小间距（翻译紧跟），组末行正常间距（组与组分开）
-                        Spacer(Modifier.height(if (!isLastInGroup && isJp) 6.dp else 27.dp))
+                        Spacer(Modifier.height(if (!isLastInGroup && isJp) 6.dp else lyricGroupGapDp))
                         }
                     }
                 }
@@ -3026,7 +3571,7 @@ private fun LyricPanelContent(
             Row(
                 Modifier.align(Alignment.BottomStart)
                     // v1.5.71：跟随 lyricSidePad —— 手机仍是 8dp（文字进 16dp），平板 0（与歌词/标题同一条左缘）
-                    .padding(start = (lyricSidePad - 16.dp).coerceAtLeast(0.dp), bottom = 6.dp)
+                    .padding(start = (lyricSidePad - 16.dp).coerceAtLeast(0.dp), bottom = if (lyricFontSp < 24.sp) 16.dp else 6.dp)
                     .clip(RoundedCornerShape(8.dp))
                     .background(Color.White.copy(alpha = 0.10f))
                     .clickable { showSourceDialog = true }
@@ -3167,10 +3712,10 @@ private fun LyricPanelContent(
                 },
                 confirmButton = {
                     TextButton(onClick = { showSourceDialog = false }) {
-                        Text("关闭", color = Color(0xFF1F6FEB))
+                        Text("关闭", color = Color(0xFFFF7A1A))
                     }
                 },
-                containerColor = Color(0xFF1C1C1E),
+                containerColor = Color(0xFF202126),
                 titleContentColor = Color.White,
                 textContentColor = Color.White
             )
@@ -3183,42 +3728,134 @@ private fun LyricPanelContent(
  * 中央按钮三态：缓冲中转圈动画 → 加载失败静止转圈图标（点击重试）→ 正常播放/暂停。
  * 播放开始/暂停瞬间状态变化只触发本行重组，不整屏重组（滑入动画期间播放启动也不卡）。
  */
+/**
+ * v1.6.7-ui1 播放控制行（设计图版式）：
+ * 左随机圆钮 / 上一首 / 中央橙色霓虹环播放键 / 下一首 / 右循环圆钮。
+ * 随机与循环暂时都走现有的播放模式循环（PlayerManager 只有一个 cycle 入口），
+ * 当前模式对应的那颗亮橙色；等接口补齐再拆成独立开关。
+ * 本行固定高度：缓冲/失败/正常三态同高，封面与进度条不上下跳（v1.5.4 的教训）。
+ */
 @Composable
-private fun PlayerControlsRow() {
-    val playing by PlayerManager.isPlaying.collectAsStateWithLifecycle()
+private fun PlayerControlsRow(playMode: PlayMode, compact: Boolean = false, onOpenQueue: () -> Unit = {}) {
+    val playing by PlayerManager.playWhenReady.collectAsStateWithLifecycle()
     val buffering by PlayerManager.buffering.collectAsStateWithLifecycle()
     val retryPrompt by PlayerManager.retryPrompt.collectAsStateWithLifecycle()
-    // v1.5.4 切歌不跳（真因）：中央按钮三态原先尺寸不一致——正常态 IconButton 默认 48dp（material3 1.2.1
-    // 的 IconButton 会 minimumInteractiveComponentSize 到 48dp，里面 72dp 的 Icon 实际被钳成 48dp），
-    // 而缓冲态 / 失败态显式写了 size(72.dp)。切歌瞬间 buffering=true → 本行高度 48dp→72dp（+24dp）
-    // → 面板占位被压缩，封面（居中）与进度条整体上抬约 12~24dp，缓冲结束再落回，
-    // 就是用户看到的"往上抬两毫米又落下来"。
-    // 修复：本行固定 48dp 高，三态都按 48dp 排，高度不再随播放状态变化；视觉尺寸与原来完全一致。
-    Box(Modifier.fillMaxWidth().height(48.dp), contentAlignment = Alignment.Center) {
-        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = { PlayerManager.prev() }) {
-                Icon(Icons.Filled.SkipPrevious, null, tint = Color.White, modifier = Modifier.size(48.dp))
-            }
-            when {
-                buffering -> IconButton(onClick = { }, modifier = Modifier.size(48.dp)) {
-                    CircularProgressIndicator(
-                        modifier = Modifier.size(32.dp),
-                        color = Color.White,
-                        strokeWidth = 2.5.dp
-                    )
-                }
-                retryPrompt -> IconButton(onClick = { PlayerManager.retryNow() }, modifier = Modifier.size(48.dp)) {
-                    Icon(Icons.Filled.Refresh, contentDescription = null, tint = Color.White,
-                        modifier = Modifier.size(32.dp))
-                }
-                else -> IconButton(onClick = { PlayerManager.togglePlayPause() }) {
-                    Icon(if (playing) Icons.Filled.Pause else Icons.Filled.PlayArrow, null,
-                        tint = Color.White, modifier = Modifier.size(48.dp))
-                }
-            }
-            IconButton(onClick = { PlayerManager.next() }) {
-                Icon(Icons.Filled.SkipNext, null, tint = Color.White, modifier = Modifier.size(48.dp))
+    val ringSize = if (compact) 52.dp else 62.dp
+    Row(
+        Modifier.fillMaxWidth().height(if (compact) 56.dp else 64.dp),
+        horizontalArrangement = Arrangement.SpaceEvenly,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        NeoCircleButton(
+            icon = when (playMode) {
+                PlayMode.REPEAT_ONE -> Icons.Outlined.RepeatOne
+                PlayMode.REPEAT_ALL -> Icons.Outlined.Repeat
+                PlayMode.SHUFFLE -> Icons.Outlined.Shuffle
+                else -> Icons.Outlined.QueueMusic
+            },
+            contentDescription = "循环播放",
+            size = if (compact) 40.dp else 38.dp,
+            iconSize = 18.dp,
+            tint = NeoColors.Accent,
+            onClick = { PlayerManager.cycleRepeatMode() }
+        )
+        run {
+            var pressed_prev by remember { mutableStateOf(false) }
+            Box(
+                Modifier
+                    .size(48.dp)
+                    .pointerInput(Unit) {
+                        detectTapGestures(onPress = {
+                            pressed_prev = true
+                            tryAwaitRelease()
+                            pressed_prev = false
+                            PlayerManager.prev()
+                        })
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    Icons.Filled.SkipPrevious, null,
+                    tint = if (pressed_prev) NeoColors.Accent else Color.White,
+                    modifier = Modifier.size(if (compact) 30.dp else 26.dp)
+                )
             }
         }
+        // 中央播放键：美术资源（霓虹环/光晕/符号打光全烘焙在图里，圆占图宽 62.5%）
+        // 播放键整图美术素材（设计图原图裁切）：按压无弹起/凹陷联动，只切换中间图标
+        val playBitmap = ImageBitmap.imageResource(
+            if (playing && !buffering && !retryPrompt) R.drawable.btn_pause
+            else R.drawable.btn_play_design
+        )
+        Box(
+            Modifier
+                .size(ringSize)
+                .drawBehind {
+                    val imgSide = size.width / 0.625f
+                    val imgOff = (size.width - imgSide) / 2f
+                    drawImage(
+                        image = playBitmap,
+                        dstOffset = androidx.compose.ui.unit.IntOffset(
+                            imgOff.roundToInt(), imgOff.roundToInt()
+                        ),
+                        dstSize = androidx.compose.ui.unit.IntSize(
+                            imgSide.roundToInt(), imgSide.roundToInt()
+                        ),
+                        filterQuality = FilterQuality.High
+                    )
+                }
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null
+                ) {
+                    if (retryPrompt) PlayerManager.retryNow()
+                    else if (!buffering) PlayerManager.togglePlayPause()
+                },
+            contentAlignment = Alignment.Center
+        ) {
+            when {
+                buffering -> CircularProgressIndicator(
+                    modifier = Modifier.size(26.dp),
+                    color = NeoColors.Accent,
+                    strokeWidth = 2.5.dp
+                )
+                retryPrompt -> Icon(
+                    Icons.Filled.Refresh, contentDescription = "重试",
+                    tint = NeoColors.Accent,
+                    modifier = Modifier.size(28.dp)
+                )
+                else -> Unit
+            }
+        }
+        run {
+            var pressed_next by remember { mutableStateOf(false) }
+            Box(
+                Modifier
+                    .size(48.dp)
+                    .pointerInput(Unit) {
+                        detectTapGestures(onPress = {
+                            pressed_next = true
+                            tryAwaitRelease()
+                            pressed_next = false
+                            PlayerManager.next()
+                        })
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    Icons.Filled.SkipNext, null,
+                    tint = if (pressed_next) NeoColors.Accent else Color.White,
+                    modifier = Modifier.size(if (compact) 30.dp else 26.dp)
+                )
+            }
+        }
+        NeoCircleButton(
+            icon = Icons.Outlined.QueueMusic,
+            contentDescription = "播放列表",
+            size = if (compact) 40.dp else 38.dp,
+            iconSize = 18.dp,
+            tint = Color(0xFFA8ABB2),
+            onClick = onOpenQueue
+        )
     }
 }

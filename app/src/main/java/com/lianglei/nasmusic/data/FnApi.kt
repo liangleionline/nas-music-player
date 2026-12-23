@@ -282,7 +282,9 @@ object FnApi {
         val title = t.optString("title", "Unknown").let { if (it == "null") "Unknown" else it }
         val artist = try {
             t.optJSONArray("artists")?.let { a ->
-                if (a.length() > 0) a.optJSONObject(0)?.optString("name", "") ?: "" else ""
+                (0 until a.length()).mapNotNull { i ->
+                    a.optJSONObject(i)?.optString("name", "")?.takeIf { it.isNotEmpty() }
+                }.joinToString(" / ")
             } ?: ""
         } catch (e: Exception) {
             ""

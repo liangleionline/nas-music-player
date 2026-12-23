@@ -45,6 +45,13 @@ object PlayerManager {
     private val _isPlaying = MutableStateFlow(false)
     val isPlaying: StateFlow<Boolean> = _isPlaying.asStateFlow()
 
+    /**
+     * 播放意图（playWhenReady）：切歌缓冲时 isPlaying 会短暂变 false，
+     * 播放键图标跟着闪；图标改看这个，缓冲期间不变。
+     */
+    private val _playWhenReady = MutableStateFlow(false)
+    val playWhenReady: StateFlow<Boolean> = _playWhenReady.asStateFlow()
+
     /** 是否已连上播放服务（v1.5.26：播放页在数据未就绪时按此显示"连接中/恢复中"） */
     private val _bound = MutableStateFlow(false)
     val bound: StateFlow<Boolean> = _bound.asStateFlow()
@@ -100,6 +107,7 @@ object PlayerManager {
         // 报过一次 true（或回调漏了一次 false），UI 就会一直显示"暂停键"（以为在播），
         // 而实际没有任何音频在放。这里以 controller 的真实状态为准先校正一次。
         _isPlaying.value = controller.isPlaying
+        _playWhenReady.value = controller.playWhenReady
         _buffering.value = controller.playbackState == Player.STATE_BUFFERING
         // v1.5.2：重新绑定后必须把 mode 下发给底层，否则 Activity 重建/回前台时
         // 底层可能还留着上一次的 shuffle 状态，导致"显示顺序播放、实际随机跳歌"
@@ -194,6 +202,9 @@ object PlayerManager {
         }
         override fun onIsPlayingChanged(playing: Boolean) {
             _isPlaying.value = playing
+        }
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            _playWhenReady.value = playWhenReady
         }
         // v1.5.2：底层 shuffle 被外部改动时以底层为准回写 UI，保证"界面显示的模式"永远是真的
         override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) {
@@ -424,8 +435,15 @@ object PlayerManager {
         }
     }
 
-    fun next() = controller?.seekToNext().let {}
-    fun prev() = controller?.seekToPrevious().let {}
+    /** 切歌后一律自动播放：不管切之前是暂停还是播放，换完歌直接出声。 */
+    private fun ensurePlaying(c: MediaController) {
+        _playWhenReady.value = true
+        if (c.playbackState == Player.STATE_IDLE || c.playbackState == Player.STATE_ENDED) c.prepare()
+        c.play()
+    }
+
+    fun next() { controller?.let { it.seekToNext(); ensurePlaying(it) } }
+    fun prev() { controller?.let { it.seekToPrevious(); ensurePlaying(it) } }
 
     /**
      * v1.5.60：迷你播放条左右滑动切歌专用。
@@ -438,6 +456,7 @@ object PlayerManager {
         val c = controller ?: return false
         if (!c.hasNextMediaItem()) return false
         c.seekToNextMediaItem()
+        ensurePlaying(c)
         return true
     }
 
@@ -445,12 +464,15 @@ object PlayerManager {
         val c = controller ?: return false
         if (!c.hasPreviousMediaItem()) return false
         c.seekToPreviousMediaItem()
+        ensurePlaying(c)
         return true
     }
     fun seekTo(ms: Long) { controller?.seekTo(ms); _positionMs.value = ms; saveState() }
 
     /** 随机播放按钮：顺序播放 → 列表循环 → 单曲循环 → 随机播放，循环切换 */
-    fun cyclePlayMode() {
+    /** 右侧循环按钮：顺序播放 → 列表循环 → 单曲循环 之间切换（同时关掉随机）。 */
+    fun cycleRepeatMode() {
+        // 随机开着时以随机前的循环模式为基准往下切，避免第一下只关随机、图标不变像没反应
         _playMode.value = when (_playMode.value) {
             PlayMode.SEQUENTIAL -> PlayMode.REPEAT_ALL
             PlayMode.REPEAT_ALL -> PlayMode.REPEAT_ONE
@@ -459,6 +481,10 @@ object PlayerManager {
         }
         persistMode()
         applyModeToController()
+        toastMode()
+    }
+
+    private fun toastMode() {
         // v1.5.2：切模式后给一句文字反馈，"顺序播放"和"列表循环"图标区别不明显，避免误读
         appCtx?.let { ctx ->
             val msg = when (_playMode.value) {
