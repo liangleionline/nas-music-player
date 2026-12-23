@@ -439,6 +439,84 @@ object FnApi {
         list
     }
 
+    /**
+     * v1.6.7-r388：飞牛音乐「收藏（我喜欢）」。
+     *
+     * 收藏在服务端是一棵独立资源（与歌单并列），路径与请求体取自 NAS 自带网页端的打包产物
+     * （`/music/static/assets/` 下的 js bundle），并在 NAS 上确认过响应：
+     * ```
+     * GET  {baseUrl}/favorite-track/list?page=&size=&sort=     收藏曲目分页（每条是完整 track，含 guid）
+     * POST {baseUrl}/favorite-track/create  {"trackGUID": g}   收藏
+     * POST {baseUrl}/favorite-track/delete  {"trackGUID": g}   取消收藏
+     * ```
+     * 未登录时统一返回 `{"code":99999,"msg":"INVALID TOKEN"}`；不存在的路径会落到网页端 SPA（返回 HTML），
+     * 所以"拿到 JSON + code≠0"就能确认接口存在、只是没权限。
+     */
+    suspend fun fetchFavoriteGuids(): Set<String>? = withContext(Dispatchers.IO) {
+        try {
+            val out = mutableSetOf<String>()
+            var page = 1
+            var done = false
+            // 收藏数量通常远小于曲库；每页 100 与曲库同步保持同一口径，不带 sort（用服务端默认序，
+            // 少传一个参数就少一个被旧版本服务端判非法的可能）
+            while (!done && page <= 200) {
+                val url = "$baseUrl/favorite-track/list?page=$page&size=100"
+                val json = JSONObject(httpGet(url))
+                if (json.optInt("code", -1) != 0) return@withContext null
+                val data = json.optJSONObject("data")
+                val arr = data?.optJSONArray("list")
+                if (data == null || arr == null) {
+                    done = true
+                } else {
+                    for (i in 0 until arr.length()) {
+                        val g = arr.optJSONObject(i)?.optString("guid", "").orEmpty()
+                        if (g.isNotEmpty() && g != "null") out.add(g)
+                    }
+                    val total = data.optInt("total", 0)
+                    if (arr.length() == 0 || out.size >= total) done = true else page++
+                }
+            }
+            out
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
+    /** 收藏 / 取消收藏一首歌。成功返回 null，失败返回可直接展示给用户的原因（不含 token）。 */
+    suspend fun setFavorite(guid: String, favorite: Boolean): String? = withContext(Dispatchers.IO) {
+        try {
+            val path = if (favorite) "favorite-track/create" else "favorite-track/delete"
+            val bodyStr = JSONObject().put("trackGUID", guid).toString()
+            val req = Request.Builder()
+                .url("$baseUrl/$path")
+                .post(bodyStr.toRequestBody("application/json".toMediaType()))
+                .apply {
+                    if (token.isNotEmpty()) header("Authorization", token)
+                }
+                .build()
+            client.newCall(req).execute().use { resp ->
+                val text = resp.body?.string() ?: ""
+                if (!resp.isSuccessful) {
+                    "HTTP ${resp.code} ${text.take(80).replace('\n', ' ')}"
+                } else {
+                    val json = try {
+                        JSONObject(text)
+                    } catch (e: Exception) {
+                        null
+                    }
+                    when {
+                        json == null -> "服务端返回无法解析：${text.take(60)}"
+                        json.optInt("code", -1) != 0 ->
+                            json.optString("msg", "").ifBlank { "code=${json.optInt("code", -1)}" }
+                        else -> null
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            t.message ?: t.javaClass.simpleName
+        }
+    }
+
     private fun sha256Hex(input: String): String {
         val md = MessageDigest.getInstance("SHA-256")
         return md.digest(input.toByteArray()).joinToString("") { "%02x".format(it) }

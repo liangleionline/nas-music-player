@@ -260,6 +260,22 @@ GET {baseUrl}/track/playlist-detail/list?playlistGUID=<guid>&page=<page>&size=10
 
 ---
 
+## 7.1 收藏（我喜欢）
+
+```
+GET  {baseUrl}/favorite-track/list?page=1&size=100
+POST {baseUrl}/favorite-track/create
+POST {baseUrl}/favorite-track/delete
+```
+
+- `create` / `delete` 的 body 都是 `{"trackGUID": "<guid>"}`，鉴权头同其他接口（裸 token，不加 Bearer）。
+- `list` 返回与全库曲目同结构的 track 对象数组，取 `guid` 组成集合即可当前端状态用；分页按 `page` / `size` 翻到底。
+- 未登录或 token 失效时这三个接口回 `{"code":99999,"msg":"INVALID TOKEN"}`；路径不存在则会掉回网页端返回 HTML，可据此判断接口是否真的存在。
+- 客户端实现：`data/Favorites.kt` 维护 guid 集合镜像（进播放页拉一次、5 分钟内复用，写成功即本地更新），`FnApi.fetchFavoriteGuids()` 读、`FnApi.setFavorite()` 写。
+- 收藏依赖服务端曲目 `guid`，本地音源没有 guid，界面上不提供收藏入口。
+
+---
+
 ## 8. 踩坑记录
 
 1. **路径藏在嵌套字段**：`audioSpec.path` 是嵌套对象里的字段，只扫 track 顶层永远拿不到 → 目录树 0 目录。必须递归/逐层探测。
@@ -277,5 +293,6 @@ GET {baseUrl}/track/playlist-detail/list?playlistGUID=<guid>&page=<page>&size=10
 | --- | --- |
 | `app/src/main/java/com/lianglei/nasmusic/data/FnApi.kt` | 全部 API 客户端：配置解析 / 登录 / 拉取曲目 / 歌单 / 封面 URL / 路径探测与前缀剥离 |
 | `app/src/main/java/com/lianglei/nasmusic/ui/screens/Screens.kt` | `FolderBrowserScreen`：目录树构建与逐层浏览 UI |
+| `app/src/main/java/com/lianglei/nasmusic/data/Favorites.kt` | 飞牛「我喜欢」的本地镜像：拉取收藏 guid 集合、写成功后即时更新 |
 
 许可证：本文档随项目以 GPL-3.0 发布。

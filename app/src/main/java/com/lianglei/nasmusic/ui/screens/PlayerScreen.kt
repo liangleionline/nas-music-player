@@ -69,6 +69,8 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import com.lianglei.nasmusic.R
 import com.lianglei.nasmusic.data.LyricsDebugLog
+import com.lianglei.nasmusic.data.Favorites
+import com.lianglei.nasmusic.data.nasGuidOf
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.SpanStyle
@@ -1410,12 +1412,22 @@ private fun NeoChip(text: String, accent: Boolean = false) {
 
 /**
  * v1.6.7-ui1 标题下方信息行：左音质/格式/专辑标签，右收藏/分享圆钮。
- * 收藏与分享先做 UI 占位（本地状态 + 提示），等飞牛接口对接时再接真功能。
+ *
+ * v1.6.7-r388：收藏接上飞牛音乐真正的「我喜欢」（`/favorite-track`）——点亮把歌收进 NAS 的收藏，
+ * 再点一次取消。状态以服务端 guid 集合为准（见 data/Favorites.kt），本地歌曲没有 guid，不显示收藏钮。
  */
 @Composable
 private fun PlayerMetaRow(song: Song?, onOpenAlbum: ((Long) -> Unit)? = null) {
     val ctx = LocalContext.current
-    var liked by remember(song?.id) { mutableStateOf(false) }
+    val favScope = androidx.compose.runtime.rememberCoroutineScope()
+    val guid = remember(song?.id) { nasGuidOf(song) }
+    val favGuids by Favorites.guids.collectAsStateWithLifecycle()
+    val liked = guid != null && favGuids?.contains(guid) == true
+    var favBusy by remember(guid) { mutableStateOf(false) }
+    LaunchedEffect(guid) {
+        // 进页面时对齐一次服务端收藏状态（5 分钟内不重复拉，见 Favorites.STALE_MS）
+        if (guid != null) Favorites.refreshIfStale()
+    }
     val shareScope = androidx.compose.runtime.rememberCoroutineScope()
     Row(
         Modifier.fillMaxWidth().height(32.dp),
@@ -1444,21 +1456,33 @@ private fun PlayerMetaRow(song: Song?, onOpenAlbum: ((Long) -> Unit)? = null) {
             }
         }
         Spacer(Modifier.width(10.dp))
-        NeoCircleButton(
-            size = 32.dp, iconSize = 16.dp,
-            icon = if (liked) Icons.Filled.Favorite else Icons.Outlined.FavoriteBorder,
-            contentDescription = "收藏",
-            tint = if (liked) NeoColors.Accent else Color(0xFFA8ABB2),
-            onClick = {
-                liked = !liked
-                Toast.makeText(
-                    ctx,
-                    if (liked) "已收藏（本地标记，接口待接入）" else "已取消收藏",
-                    Toast.LENGTH_SHORT
-                ).show()
-            }
-        )
-        Spacer(Modifier.width(10.dp))
+        if (guid != null) {
+            NeoCircleButton(
+                size = 32.dp, iconSize = 16.dp,
+                icon = if (liked) Icons.Filled.Favorite else Icons.Outlined.FavoriteBorder,
+                contentDescription = if (liked) "取消收藏" else "收藏",
+                tint = if (liked) NeoColors.Accent else Color(0xFFA8ABB2),
+                onClick = click@{
+                    if (favBusy) return@click
+                    favBusy = true
+                    favScope.launch {
+                        val target = !liked
+                        val err = Favorites.setFavorite(guid, target)
+                        favBusy = false
+                        Toast.makeText(
+                            ctx,
+                            when {
+                                err == null && target -> "收藏成功"
+                                err == null -> "取消收藏"
+                                else -> "收藏失败：$err"
+                            },
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+            )
+            Spacer(Modifier.width(10.dp))
+        }
         NeoCircleButton(
             size = 32.dp, iconSize = 16.dp,
             icon = Icons.Outlined.IosShare,
